@@ -274,6 +274,7 @@ int m8_demo_boot(m8_demo *d) {
         if (d->have_identity && d->model != 0)
             return fail(d, "Expected M8 Headless identity; present=%u, model=%u, version=%u.%u.%u",
                         d->have_identity, d->model, d->major, d->minor, d->patch);
+        if (m8_demo_advance(d, 0.5) < 0) return -1;
     }
     if (mask(d, 0) < 0) return -1;
     d->deadline = UINT64_MAX;

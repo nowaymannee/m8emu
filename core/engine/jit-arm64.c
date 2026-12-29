@@ -75,6 +75,9 @@ m8_jit *m8_jit_create(const m8_mem *mem, const m8_firmware_profile *profile) {
     (void)profile;
     return NULL;
 }
+void m8_jit_set_fast_io(m8_jit *jit, uint8_t *dwt, uint32_t *nvic_iser, const uint32_t *nvic_ispr) {
+    (void)jit; (void)dwt; (void)nvic_iser; (void)nvic_ispr;
+}
 
 void m8_jit_destroy(m8_jit *jit) { free(jit); }
 void m8_jit_invalidate_all(m8_jit *jit) { (void)jit; }
@@ -181,6 +184,11 @@ struct m8_jit {
     void *exit_budget_trampoline;
     void *exit_fallback_trampoline;
     void *exit_miss_trampoline;
+    void *hi_read_trampoline;
+    void *nvic_write_trampoline;
+    uintptr_t dwt_host;
+    uintptr_t nvic_iser_host;
+    uintptr_t nvic_ispr_host;
     int32_t run_budget;
     uint32_t run_pad;
     uint64_t run_executed;
@@ -215,9 +223,14 @@ struct m8_jit {
 #define OFF_JIT_DISPATCH  ((uint32_t)offsetof(m8_jit, dispatch_tbl_ptr))
 #define OFF_JIT_CHAIN     ((uint32_t)offsetof(m8_jit, chain_trampoline))
 #define OFF_JIT_EXIT_BUD  ((uint32_t)offsetof(m8_jit, exit_budget_trampoline))
-#define OFF_JIT_EXIT_FB   ((uint32_t)offsetof(m8_jit, exit_fallback_trampoline))
-#define OFF_JIT_EXIT_MISS ((uint32_t)offsetof(m8_jit, exit_miss_trampoline))
-#define OFF_JIT_BUDGET    ((uint32_t)offsetof(m8_jit, run_budget))
+#define OFF_JIT_EXIT_FB    ((uint32_t)offsetof(m8_jit, exit_fallback_trampoline))
+#define OFF_JIT_EXIT_MISS  ((uint32_t)offsetof(m8_jit, exit_miss_trampoline))
+#define OFF_JIT_HI_READ    ((uint32_t)offsetof(m8_jit, hi_read_trampoline))
+#define OFF_JIT_NVIC_WRITE ((uint32_t)offsetof(m8_jit, nvic_write_trampoline))
+#define OFF_JIT_DWT        ((uint32_t)offsetof(m8_jit, dwt_host))
+#define OFF_JIT_NVIC_ISER  ((uint32_t)offsetof(m8_jit, nvic_iser_host))
+#define OFF_JIT_NVIC_ISPR  ((uint32_t)offsetof(m8_jit, nvic_ispr_host))
+#define OFF_JIT_BUDGET     ((uint32_t)offsetof(m8_jit, run_budget))
 #define OFF_JIT_EXECUTED  ((uint32_t)offsetof(m8_jit, run_executed))
 
 /* --------------------------------------------------------------------------
@@ -569,6 +582,7 @@ static inline void e_msr_fpsr(jit_buf *b, unsigned rt) { emit(b, 0xd51b4420u | r
 
 /* Indirect branch / ret */
 static inline void e_br(jit_buf *b, unsigned rn) { emit(b, 0xd61f0000u | (rn << 5)); }
+static inline void e_blr(jit_buf *b, unsigned rn) { emit(b, 0xd63f0000u | (rn << 5)); }
 static inline void e_ret(jit_buf *b) { emit(b, 0xd65f03c0u); }
 
 /* Loads / Stores (unsigned scaled offset) */
@@ -857,6 +871,106 @@ static int jit_build_trampolines(m8_jit *jit) {
     uint32_t pm2 = emit_b_placeholder(&b);
     patch_b(&b, pm2, exit_common);
 
+    /* hi_read_trampoline: w15 = guest addr (>= 0x80000000, zero-ext in x15), w16 = span (1/2/4).
+     * Resolves DWT (0xe0001000..0xe0001fff) and NVIC ISER (0xe000e100..0xe000e11c, aligned 4B).
+     * Output: x15 = host pointer, or 0 if unhandled. Preserves NZCV and x0..x14. */
+    jit->hi_read_trampoline = b.cur;
+    e_mov_imm32(&b, REG_X17, 0xe0001000u);
+    e_sub_reg(&b, 1, 0, REG_X17, REG_X15, REG_X17, 0, 0);
+    uint32_t hr_fail1 = emit_tbz_placeholder(&b, REG_X17, 63, 1);
+    e_add_reg(&b, 1, 0, REG_X17, REG_X17, REG_X16, 0, 0);
+    e_sub_imm(&b, 1, 0, REG_X17, REG_X17, 1u, 1);
+    e_sub_imm(&b, 1, 0, REG_X17, REG_X17, 1u, 0);
+    uint32_t hr_try_nvic = emit_tbz_placeholder(&b, REG_X17, 63, 0);
+    e_ldr_uimm(&b, 3, REG_X17, REG_JIT, OFF_JIT_DWT);
+    uint32_t hr_fail2 = emit_cbz_placeholder(&b, 1, REG_X17, 0);
+    e_ubfx(&b, REG_X15, REG_X15, 0, 12);
+    e_add_reg(&b, 1, 0, REG_X15, REG_X17, REG_X15, 0, 0);
+    e_ret(&b);
+
+    uint32_t hr_nvic_off = buf_off(&b);
+    patch_tbz(&b, hr_try_nvic, hr_nvic_off);
+    e_sub_imm(&b, 0, 0, REG_X17, REG_X16, 4u, 0);
+    uint32_t hr_fail3 = emit_cbz_placeholder(&b, 0, REG_X17, 1);
+    e_mov_imm32(&b, REG_X17, 0xe000e100u);
+    e_sub_reg(&b, 1, 0, REG_X17, REG_X15, REG_X17, 0, 0);
+    uint32_t hr_fail4 = emit_tbz_placeholder(&b, REG_X17, 63, 1);
+    uint32_t hr_fail5 = emit_tbz_placeholder(&b, REG_X17, 0, 1);
+    uint32_t hr_fail6 = emit_tbz_placeholder(&b, REG_X17, 1, 1);
+    e_sub_imm(&b, 1, 0, REG_X16, REG_X17, 32u, 0);
+    uint32_t hr_fail7 = emit_tbz_placeholder(&b, REG_X16, 63, 0);
+    e_ldr_uimm(&b, 3, REG_X16, REG_JIT, OFF_JIT_NVIC_ISER);
+    uint32_t hr_fail8 = emit_cbz_placeholder(&b, 1, REG_X16, 0);
+    e_add_reg(&b, 1, 0, REG_X15, REG_X16, REG_X17, 0, 0);
+    e_ret(&b);
+
+    uint32_t hr_fail_off = buf_off(&b);
+    patch_tbz(&b, hr_fail1, hr_fail_off);
+    patch_bcond(&b, hr_fail2, hr_fail_off);
+    patch_bcond(&b, hr_fail3, hr_fail_off);
+    patch_tbz(&b, hr_fail4, hr_fail_off);
+    patch_tbz(&b, hr_fail5, hr_fail_off);
+    patch_tbz(&b, hr_fail6, hr_fail_off);
+    patch_tbz(&b, hr_fail7, hr_fail_off);
+    patch_bcond(&b, hr_fail8, hr_fail_off);
+    e_movz(&b, 1, REG_X15, 0, 0);
+    e_ret(&b);
+
+    /* nvic_write_trampoline: w15 = guest addr (>= 0x80000000, zero-ext in x15), w16 = value.
+     * Handles aligned 32-bit writes to NVIC ISER (when (ispr[bank] & val) == 0) and ICER.
+     * Output: w17 = 1 if handled, 0 if unhandled. Preserves NZCV and x0..x14. */
+    jit->nvic_write_trampoline = b.cur;
+    uint32_t nw_fail1 = emit_tbz_placeholder(&b, REG_X15, 0, 1);
+    uint32_t nw_fail2 = emit_tbz_placeholder(&b, REG_X15, 1, 1);
+    e_mov_imm32(&b, REG_X17, 0xe000e100u);
+    e_sub_reg(&b, 1, 0, REG_X17, REG_X15, REG_X17, 0, 0);
+    uint32_t nw_fail3 = emit_tbz_placeholder(&b, REG_X17, 63, 1);
+    uint32_t nw_try_icer = emit_tbz_placeholder(&b, REG_X17, 7, 1);
+
+    e_sub_imm(&b, 1, 0, REG_X15, REG_X17, 32u, 0);
+    uint32_t nw_fail4 = emit_tbz_placeholder(&b, REG_X15, 63, 0);
+    e_ldr_uimm(&b, 3, REG_X15, REG_JIT, OFF_JIT_NVIC_ISPR);
+    uint32_t nw_fail5 = emit_cbz_placeholder(&b, 1, REG_X15, 0);
+    e_add_reg(&b, 1, 0, REG_X15, REG_X15, REG_X17, 0, 0);
+    e_ldr_uimm(&b, 2, REG_X15, REG_X15, 0);
+    e_and_reg(&b, 0, REG_X15, REG_X15, REG_X16);
+    uint32_t nw_fail6 = emit_cbz_placeholder(&b, 0, REG_X15, 1);
+    e_ldr_uimm(&b, 3, REG_X15, REG_JIT, OFF_JIT_NVIC_ISER);
+    uint32_t nw_fail7 = emit_cbz_placeholder(&b, 1, REG_X15, 0);
+    e_add_reg(&b, 1, 0, REG_X15, REG_X15, REG_X17, 0, 0);
+    e_ldr_uimm(&b, 2, REG_X17, REG_X15, 0);
+    e_orr_reg(&b, 0, REG_X17, REG_X17, REG_X16);
+    e_str_uimm(&b, 2, REG_X17, REG_X15, 0);
+    e_movz(&b, 0, REG_X17, 1, 0);
+    e_ret(&b);
+
+    uint32_t nw_icer_off = buf_off(&b);
+    patch_tbz(&b, nw_try_icer, nw_icer_off);
+    e_sub_imm(&b, 1, 0, REG_X17, REG_X17, 128u, 0);
+    e_sub_imm(&b, 1, 0, REG_X15, REG_X17, 32u, 0);
+    uint32_t nw_fail8 = emit_tbz_placeholder(&b, REG_X15, 63, 0);
+    e_ldr_uimm(&b, 3, REG_X15, REG_JIT, OFF_JIT_NVIC_ISER);
+    uint32_t nw_fail9 = emit_cbz_placeholder(&b, 1, REG_X15, 0);
+    e_add_reg(&b, 1, 0, REG_X15, REG_X15, REG_X17, 0, 0);
+    e_ldr_uimm(&b, 2, REG_X17, REG_X15, 0);
+    e_bic_reg(&b, 0, REG_X17, REG_X17, REG_X16);
+    e_str_uimm(&b, 2, REG_X17, REG_X15, 0);
+    e_movz(&b, 0, REG_X17, 1, 0);
+    e_ret(&b);
+
+    uint32_t nw_fail_off = buf_off(&b);
+    patch_tbz(&b, nw_fail1, nw_fail_off);
+    patch_tbz(&b, nw_fail2, nw_fail_off);
+    patch_tbz(&b, nw_fail3, nw_fail_off);
+    patch_tbz(&b, nw_fail4, nw_fail_off);
+    patch_bcond(&b, nw_fail5, nw_fail_off);
+    patch_bcond(&b, nw_fail6, nw_fail_off);
+    patch_bcond(&b, nw_fail7, nw_fail_off);
+    patch_tbz(&b, nw_fail8, nw_fail_off);
+    patch_bcond(&b, nw_fail9, nw_fail_off);
+    e_movz(&b, 0, REG_X17, 0, 0);
+    e_ret(&b);
+
     size_t used = jit_align_up((size_t)buf_off(&b), 16u);
     jit->trampoline_end = M8_JIT_TAIL_OFFSET + M8_JIT_TAIL_SIZE;
     jit->code_used = jit->trampoline_end;
@@ -910,6 +1024,16 @@ typedef struct jit_ctx {
     struct { uint32_t target_pc, patch_off; } pend[M8_JIT_CTX_PENDING];
     jit_insn insns[M8_JIT_MAX_INSNS];
     jit_bail_site bails[M8_JIT_MAX_BAILS];
+    uint32_t nhi_reads;
+    struct {
+        uint32_t patch_off, resume_off, pc, prefix_count;
+        uint8_t span, itstate;
+    } hi_reads[M8_JIT_MAX_BAILS];
+    uint32_t nnvic_writes;
+    struct {
+        uint32_t patch_off, done_off, pc, prefix_count;
+        uint8_t val_reg, itstate;
+    } nvic_writes[M8_JIT_MAX_BAILS];
 } jit_ctx;
 
 static int bad_gpr(unsigned r) { return r == 13u || r == 15u; }
@@ -1497,9 +1621,11 @@ static void emit_mem_check(jit_ctx *ctx, int is_write, uint32_t span,
     jit_buf *b = &ctx->b;
     unsigned tbl = is_write ? REG_WRTBL : REG_RDTBL;
 
-    /* Reject addresses >= 0x80000000 */
+    /* High addresses (>= 0x80000000): route small reads through hi_read_trampoline (DWT/NVIC ISER). */
     uint32_t p_hi = emit_tbz_placeholder(b, REG_X15, 31, 1);
-    record_bail(ctx, p_hi, PATCH_TBNZ, pc, prefix_count, itstate);
+    int use_hi_read = (!is_write && span <= 4u && ctx->nhi_reads < M8_JIT_MAX_BAILS);
+    if (!use_hi_read)
+        record_bail(ctx, p_hi, PATCH_TBNZ, pc, prefix_count, itstate);
 
     /* idx = addr >> 20 */
     e_lsr_imm(b, 0, REG_X16, REG_X15, 20);
@@ -1513,6 +1639,51 @@ static void emit_mem_check(jit_ctx *ctx, int is_write, uint32_t span,
     e_ldr_uimm(b, 3, REG_X16, REG_X16, 8);          /* host_bias */
     e_sub_imm(b, 1, 0, REG_X15, REG_X15, span, 0);  /* x15 = addr */
     e_add_reg(b, 1, 0, REG_X15, REG_X15, REG_X16, 0, 0); /* x15 = host ptr */
+
+    if (use_hi_read) {
+        uint32_t idx = ctx->nhi_reads++;
+        ctx->hi_reads[idx].patch_off = p_hi;
+        ctx->hi_reads[idx].resume_off = buf_off(b);
+        ctx->hi_reads[idx].pc = pc;
+        ctx->hi_reads[idx].prefix_count = prefix_count;
+        ctx->hi_reads[idx].span = (uint8_t)span;
+        ctx->hi_reads[idx].itstate = itstate;
+    }
+}
+
+static unsigned get_reg_or_pc(jit_buf *b, unsigned r, uint32_t pc4, unsigned scratch);
+
+/* Fast 32-bit store with NVIC ISER/ICER cold-stub fast-path (zero extra hot RAM insns).
+ * Input: w15 = guest address, val_reg (0..14) = value to store. */
+static void emit_mem_store32(jit_ctx *ctx, unsigned val_reg,
+                             uint32_t pc, uint32_t prefix_count, uint8_t itstate) {
+    jit_buf *b = &ctx->b;
+    if (val_reg >= 15u || ctx->nnvic_writes >= M8_JIT_MAX_BAILS) {
+        emit_mem_check(ctx, 1, 4, pc, prefix_count, itstate);
+        unsigned sr = get_reg_or_pc(b, val_reg, pc + 4u, REG_X16);
+        e_str_uimm(b, 2, sr, REG_X15, 0);
+        return;
+    }
+    uint32_t p_hi = emit_tbz_placeholder(b, REG_X15, 31, 1);
+    e_lsr_imm(b, 0, REG_X16, REG_X15, 20);
+    e_add_reg(b, 1, 0, REG_X16, REG_WRTBL, REG_X16, 0, 4);
+    e_ldr_uimm(b, 3, REG_X17, REG_X16, 0);
+    e_add_imm(b, 1, 0, REG_X15, REG_X15, 4u, 0);
+    e_sub_reg(b, 1, 0, REG_X17, REG_X17, REG_X15, 0, 0);
+    uint32_t p_oob = emit_tbz_placeholder(b, REG_X17, 63, 1);
+    record_bail(ctx, p_oob, PATCH_TBNZ, pc, prefix_count, itstate);
+    e_ldr_uimm(b, 3, REG_X16, REG_X16, 8);
+    e_sub_imm(b, 1, 0, REG_X15, REG_X15, 4u, 0);
+    e_add_reg(b, 1, 0, REG_X15, REG_X15, REG_X16, 0, 0);
+    e_str_uimm(b, 2, val_reg, REG_X15, 0);
+
+    uint32_t idx = ctx->nnvic_writes++;
+    ctx->nvic_writes[idx].patch_off = p_hi;
+    ctx->nvic_writes[idx].done_off = buf_off(b);
+    ctx->nvic_writes[idx].pc = pc;
+    ctx->nvic_writes[idx].prefix_count = prefix_count;
+    ctx->nvic_writes[idx].val_reg = (uint8_t)val_reg;
+    ctx->nvic_writes[idx].itstate = itstate;
 }
 
 /* Direct-link encodings (flagless: never clobber host NZCV). */
@@ -2003,12 +2174,16 @@ static void emit_thumb16(jit_ctx *ctx, const jit_insn *in, uint32_t prefix) {
         unsigned sz_l2 = (sz == 4u) ? 2u : (sz == 2u) ? 1u : 0u;
         int load = op >= 3u, sign = (op == 3u || op == 7u);
         e_add_reg(b, 0, 0, REG_X15, rn, rm, 0, 0);
-        emit_mem_check(ctx, !load, sz, in->pc, prefix, in->itstate);
-        if (load) {
-            if (sign) e_ldrs32_uimm(b, sz_l2, rd, REG_X15, 0);
-            else e_ldr_uimm(b, sz_l2, rd, REG_X15, 0);
+        if (!load && sz == 4u) {
+            emit_mem_store32(ctx, rd, in->pc, prefix, in->itstate);
         } else {
-            e_str_uimm(b, sz_l2, rd, REG_X15, 0);
+            emit_mem_check(ctx, !load, sz, in->pc, prefix, in->itstate);
+            if (load) {
+                if (sign) e_ldrs32_uimm(b, sz_l2, rd, REG_X15, 0);
+                else e_ldr_uimm(b, sz_l2, rd, REG_X15, 0);
+            } else {
+                e_str_uimm(b, sz_l2, rd, REG_X15, 0);
+            }
         }
         return;
     }
@@ -2019,9 +2194,13 @@ static void emit_thumb16(jit_ctx *ctx, const jit_insn *in, uint32_t prefix) {
         int load = !!(h & 0x800u);
         uint32_t off = ((h >> 6) & 31u) * sz;
         e_add_imm(b, 0, 0, REG_X15, rn, off, 0);
-        emit_mem_check(ctx, !load, sz, in->pc, prefix, in->itstate);
-        if (load) e_ldr_uimm(b, sz_l2, rd, REG_X15, 0);
-        else e_str_uimm(b, sz_l2, rd, REG_X15, 0);
+        if (!load && sz == 4u) {
+            emit_mem_store32(ctx, rd, in->pc, prefix, in->itstate);
+        } else {
+            emit_mem_check(ctx, !load, sz, in->pc, prefix, in->itstate);
+            if (load) e_ldr_uimm(b, sz_l2, rd, REG_X15, 0);
+            else e_str_uimm(b, sz_l2, rd, REG_X15, 0);
+        }
         return;
     }
     /* Load/store SP imm8 */
@@ -2812,6 +2991,11 @@ static void emit_thumb32(jit_ctx *ctx, const jit_insn *in, uint32_t prefix) {
             e_add_reg(b, 0, 0, REG_X15, rn, rm, 0, (l >> 4) & 3u);
         }
 
+        if (!load && sz == 4u && !wb) {
+            emit_mem_store32(ctx, rt, in->pc, prefix, in->itstate);
+            return;
+        }
+
         emit_mem_check(ctx, !load, sz, in->pc, prefix, in->itstate);
 
         if (load) {
@@ -3080,6 +3264,8 @@ static void *jit_compile_block(m8_jit *jit, uint32_t pc, uint32_t max_insns, int
     for (;;) {
         ctx.jit = jit;
         ctx.nbails = 0;
+        ctx.nhi_reads = 0;
+        ctx.nnvic_writes = 0;
         ctx.fpca_checked = 0;
         ctx.use_tail = use_tail;
         ctx.npend = 0;
@@ -3129,6 +3315,34 @@ static void *jit_compile_block(m8_jit *jit, uint32_t pc, uint32_t max_insns, int
             vc_flush(&ctx);
             const jit_insn *last = &ctx.insns[ctx.insn_count - 1u];
             emit_block_end_branch(&ctx, last->pc + last->width, ctx.insn_count, 0);
+        }
+
+        /* Emit cold high-address read stubs (DWT / NVIC ISER) */
+        for (uint32_t k = 0; k < ctx.nhi_reads; k++) {
+            uint32_t stub_off = buf_off(&ctx.b);
+            patch_tbz(&ctx.b, ctx.hi_reads[k].patch_off, stub_off);
+            e_movz(&ctx.b, 0, REG_X16, ctx.hi_reads[k].span, 0);
+            e_ldr_uimm(&ctx.b, 3, REG_X17, REG_JIT, OFF_JIT_HI_READ);
+            e_blr(&ctx.b, REG_X17);
+            uint32_t p_fail = emit_cbz_placeholder(&ctx.b, 1, REG_X15, 0);
+            record_bail(&ctx, p_fail, PATCH_CBZ, ctx.hi_reads[k].pc,
+                        ctx.hi_reads[k].prefix_count, ctx.hi_reads[k].itstate);
+            uint32_t p_res = emit_b_placeholder(&ctx.b);
+            patch_b(&ctx.b, p_res, ctx.hi_reads[k].resume_off);
+        }
+
+        /* Emit cold 32-bit NVIC ISER/ICER write stubs */
+        for (uint32_t k = 0; k < ctx.nnvic_writes; k++) {
+            uint32_t stub_off = buf_off(&ctx.b);
+            patch_tbz(&ctx.b, ctx.nvic_writes[k].patch_off, stub_off);
+            e_mov_reg(&ctx.b, 0, REG_X16, ctx.nvic_writes[k].val_reg);
+            e_ldr_uimm(&ctx.b, 3, REG_X17, REG_JIT, OFF_JIT_NVIC_WRITE);
+            e_blr(&ctx.b, REG_X17);
+            uint32_t p_fail = emit_cbz_placeholder(&ctx.b, 0, REG_X17, 0);
+            record_bail(&ctx, p_fail, PATCH_CBZ, ctx.nvic_writes[k].pc,
+                        ctx.nvic_writes[k].prefix_count, ctx.nvic_writes[k].itstate);
+            uint32_t p_done = emit_b_placeholder(&ctx.b);
+            patch_b(&ctx.b, p_done, ctx.nvic_writes[k].done_off);
         }
 
         /* Emit bail-before-effects stubs (O(1) coalesce consecutive sites for same insn) */
@@ -3255,6 +3469,13 @@ m8_jit *m8_jit_create(const m8_mem *mem, const m8_firmware_profile *profile) {
         return NULL;
     }
     return jit;
+}
+
+void m8_jit_set_fast_io(m8_jit *jit, uint8_t *dwt, uint32_t *nvic_iser, const uint32_t *nvic_ispr) {
+    if (!jit) return;
+    jit->dwt_host = (uintptr_t)dwt;
+    jit->nvic_iser_host = (uintptr_t)nvic_iser;
+    jit->nvic_ispr_host = (uintptr_t)nvic_ispr;
 }
 
 void m8_jit_destroy(m8_jit *jit) {

@@ -919,7 +919,8 @@ void m8rt_native_generic_tick(m8rt *rt) {
     bool boot_ready=rt->cdc_total>0 ||
         (!rt->options.host_handshake && rt->generic_ticks>=20000u);
     if(boot_ready) m8rt_usb_set_boot(rt);
-    uint32_t quantum=(!boot_ready && m8rt_sai_channel(rt)>=0)?4096u:30000u;
+    uint32_t quantum=(!boot_ready && m8rt_sai_channel(rt)>=0)?4096u:
+        (rt->cdc_total>=16384u?main_quantum(rt):30000u);
     pump(rt,quantum);
     if(rt->watchdog.reset_pending) return;
     deliver_watchdog(rt); deliver_systick(rt);

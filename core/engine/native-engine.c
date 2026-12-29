@@ -647,6 +647,13 @@ event_dispatch:;
         }
         return UC_ERR_OK;
     }
+#ifdef M8RT_INTERPRETER
+    if(rt->native.jit)
+        m8_jit_set_fast_io(rt->native.jit,
+                           rt->audit?NULL:rt->dwt,
+                           rt->audit?NULL:rt->nvic_iser,
+                           rt->audit?NULL:rt->nvic_ispr);
+#endif
     uint32_t polls=0;
     while(!rt->fatal && !rt->native.stopped) {
         uint32_t pc=rt->native.cpu.r[15];rt->native.stats.last_pc=pc;
@@ -672,8 +679,9 @@ event_dispatch:;
 #ifdef M8RT_INTERPRETER
         if(rt->native.interpret_only && rt->native.jit && !rt->native.arch.itstate &&
            !m8_jit_is_hook_pc(rt->native.jit,pc)) {
+            uint32_t tick_limit=2048u;
             uint32_t jit_budget=(rt->profile.has_hooks || rt->irq_nest)?8192u:
-                (uint32_t)(2048u-(rt->generic_tick_steps<2048u?rt->generic_tick_steps:0u));
+                (uint32_t)(rt->generic_tick_steps<tick_limit?tick_limit-rt->generic_tick_steps:1u);
             uint64_t jit_exec=0;
             int jrc=m8_jit_run(rt->native.jit,&rt->native.cpu,&rt->native.arch,
                                jit_budget,&jit_exec);
@@ -683,7 +691,7 @@ event_dispatch:;
                 rt->native.portable_guest+=jit_exec;
                 if(!rt->profile.has_hooks && !rt->irq_nest) {
                     rt->generic_tick_steps+=jit_exec;
-                    if(rt->generic_tick_steps>=2048u) {
+                    if(rt->generic_tick_steps>=tick_limit) {
                         rt->generic_tick_steps=0;
                         m8rt_native_generic_tick(rt);
                     }
@@ -794,9 +802,12 @@ event_dispatch:;
 #endif
         if(result) {if(!rt->fatal) m8rt_fail(rt,"native execution fault pc=%08x next=%08x result=%d",pc,rt->native.cpu.r[15],result);return UC_ERR_EXCEPTION;}
         m8rt_native_completed(rt);
-        if(!rt->profile.has_hooks && !rt->irq_nest && ++rt->generic_tick_steps>=2048u) {
-            rt->generic_tick_steps=0;
-            m8rt_native_generic_tick(rt);
+        if(!rt->profile.has_hooks && !rt->irq_nest) {
+            uint32_t tick_limit=2048u;
+            if(++rt->generic_tick_steps>=tick_limit) {
+                rt->generic_tick_steps=0;
+                m8rt_native_generic_tick(rt);
+            }
         }
     }
     return UC_ERR_OK;
