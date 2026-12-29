@@ -284,16 +284,29 @@ bool m8rt_take_irq(m8rt *rt,unsigned exc) {
     else
 #endif
     uc_reg_read_batch(rt->uc,ids,ptrs,8);
-    values[7]|=0x01000000;
-    uint32_t sp=(m8rt_reg_read(rt,UC_ARM_REG_SP)&~3u)-32;
-    uint8_t frame[32]; for(unsigned i=0;i<8;i++) m8rt_st32(frame+4*i,values[i]);
-    if(m8rt_mem_write(rt,sp,frame,32)) return false;
+    values[7]|=0x01000000u;
+    bool fp_frame=!rt->profile.has_hooks && (m8rt_reg_read(rt,UC_ARM_REG_CONTROL)&4u)!=0u;
+    uint32_t orig_sp=m8rt_reg_read(rt,UC_ARM_REG_SP);
+    uint32_t sp_pad=(!rt->profile.has_hooks && (orig_sp&4u))?4u:0u;
+    size_t frame_bytes=fp_frame?104u:32u;
+    uint32_t sp=(orig_sp&~3u)-sp_pad-(uint32_t)frame_bytes;
+    uint8_t frame[104];
+    uint32_t stacked_xpsr=(values[7]&~UINT32_C(0x200))|(sp_pad?UINT32_C(0x200):0u);
+    for(unsigned i=0;i<7;i++) m8rt_st32(frame+4*i,values[i]);
+    m8rt_st32(frame+28,stacked_xpsr);
+    if(fp_frame) {
+        for(unsigned i=0;i<16;i++) m8rt_st32(frame+32+4*i,m8rt_reg_read(rt,UC_ARM_REG_S0+(int)i));
+        m8rt_st32(frame+96,m8rt_reg_read(rt,UC_ARM_REG_FPSCR));
+        m8rt_st32(frame+100,0u);
+    }
+    if(m8rt_mem_write(rt,sp,frame,frame_bytes)) return false;
 #ifdef M8RT_PURE_NATIVE
     m8_thumb_code_cache_invalidate(&rt->native.code_cache);
 #endif
-    reg_write(rt,UC_ARM_REG_SP,sp); reg_write(rt,UC_ARM_REG_LR,0xfffffff9);
-    reg_write(rt,UC_ARM_REG_CPSR,values[7]); reg_write(rt,UC_ARM_REG_PC,handler&~1u);
-    reg_write(rt,UC_ARM_REG_XPSR,m8rt_reg_read(rt,UC_ARM_REG_XPSR)|0x01000000);
+    uint32_t entry_cpsr=values[7]&~UINT32_C(0x0600fe00);
+    reg_write(rt,UC_ARM_REG_SP,sp); reg_write(rt,UC_ARM_REG_LR,fp_frame?UINT32_C(0xffffffe9):UINT32_C(0xfffffff9));
+    reg_write(rt,UC_ARM_REG_CPSR,entry_cpsr); reg_write(rt,UC_ARM_REG_PC,handler&~1u);
+    reg_write(rt,UC_ARM_REG_XPSR,(m8rt_reg_read(rt,UC_ARM_REG_XPSR)&~UINT32_C(0x0600fc00))|0x01000000u);
     reg_write(rt,UC_ARM_REG_IPSR,exc);
     rt->exc_stack[rt->irq_nest++]=exc;
 #ifdef M8RT_NATIVE_ENGINE
@@ -341,19 +354,27 @@ static void sdhc_drain(m8rt *rt) {
 }
 static bool unstack(m8rt *rt) {
     if(!(m8rt_reg_read(rt,UC_ARM_REG_IPSR)&0x1ff) && !rt->irq_nest) return false;
+    uint32_t exc_return=m8rt_reg_read(rt,UC_ARM_REG_PC);
+    bool fp_frame=(exc_return>=UINT32_C(0xf0000000)) && ((exc_return&UINT32_C(0x10))==0u);
+    size_t frame_bytes=fp_frame?104u:32u;
     uint32_t sp=m8rt_reg_read(rt,UC_ARM_REG_SP)&~3u;
-    uint8_t frame[32]; if(m8rt_mem_read(rt,sp,frame,32)) return false;
+    uint8_t frame[104]; if(m8rt_mem_read(rt,sp,frame,frame_bytes)) return false;
     uint32_t values[8]; for(unsigned i=0;i<8;i++) values[i]=m8rt_le32(frame+4*i);
     if(values[6]<2 || values[6]>=0xf0000000u) return false;
+    uint32_t sp_pad=(values[7]&UINT32_C(0x200))?4u:0u;
     int ids[]={UC_ARM_REG_R0,UC_ARM_REG_R1,UC_ARM_REG_R2,UC_ARM_REG_R3,UC_ARM_REG_R12,UC_ARM_REG_LR,UC_ARM_REG_PC,UC_ARM_REG_CPSR};
-    void *ptrs[8]; values[6]&=~1u; values[7]|=0x01000000;
+    void *ptrs[8]; values[6]&=~1u; values[7]=(values[7]&~UINT32_C(0x200))|0x01000000u;
     for(unsigned i=0;i<8;i++) ptrs[i]=&values[i];
 #ifdef M8RT_NATIVE_ENGINE
     if(rt->native.active) {for(unsigned i=0;i<8;i++) reg_write(rt,ids[i],values[i]);}
     else
 #endif
     uc_reg_write_batch(rt->uc,ids,ptrs,8);
-    reg_write(rt,UC_ARM_REG_SP,sp+32);
+    if(fp_frame) {
+        for(unsigned i=0;i<16;i++) reg_write(rt,UC_ARM_REG_S0+(int)i,m8rt_le32(frame+32+4*i));
+        reg_write(rt,UC_ARM_REG_FPSCR,m8rt_le32(frame+96));
+    }
+    reg_write(rt,UC_ARM_REG_SP,sp+(uint32_t)frame_bytes+sp_pad);
     if(rt->irq_nest) rt->irq_nest--;
     reg_write(rt,UC_ARM_REG_IPSR,rt->irq_nest?rt->exc_stack[rt->irq_nest-1]:0);
     sdhc_drain(rt); return true;
@@ -895,8 +916,11 @@ void m8rt_native_generic_tick(m8rt *rt) {
     uint64_t start=m8rt_callback_start(false);
     rt->main_iters++;
     rt->generic_ticks++;
-    if(rt->cdc_total>0 || rt->generic_ticks>=2000u) m8rt_usb_set_boot(rt);
-    pump(rt,12000u);
+    bool boot_ready=rt->cdc_total>0 ||
+        (!rt->options.host_handshake && rt->generic_ticks>=20000u);
+    if(boot_ready) m8rt_usb_set_boot(rt);
+    uint32_t quantum=(!boot_ready && m8rt_sai_channel(rt)>=0)?4096u:30000u;
+    pump(rt,quantum);
     if(rt->watchdog.reset_pending) return;
     deliver_watchdog(rt); deliver_systick(rt);
     if(rt->audio_pending && take_exc(rt,(unsigned)(rt->audio_ch>=0?rt->audio_ch:0)+16)) rt->audio_pending=false;

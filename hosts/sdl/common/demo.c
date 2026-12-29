@@ -59,7 +59,7 @@ static int apply_packet(m8_demo *d) {
         if (n != 6) return fail(d, "Display identity packet has %zu bytes; expected 6", n);
         d->model = p[1]; d->major = p[2]; d->minor = p[3];
         d->patch = p[4]; d->font = p[5]; d->have_identity = 1;
-        if (d->model != 0 || d->font > 1)
+        if (d->model != 0 || d->font > 4)
             return fail(d, "Unsupported display model %u, font %u", d->model, d->font);
         d->text_offset = d->font ? 4 : 3;
     } else if (p[0] == 0xfd) {
@@ -254,14 +254,27 @@ static int chord(m8_demo *d, unsigned first, unsigned second) {
 
 int m8_demo_boot(m8_demo *d) {
     if (!d || d->error[0]) return -1;
-    uint64_t target = m8rt_get(d->rt, M8RT_MAIN_ITERS);
-    if (target < 10000) target = 10000;
-    while (m8rt_get(d->rt, M8RT_MAIN_ITERS) < target)
-        if (slice(d, 256) < 0) return -1;
-    if (require(d, "SONG") < 0) return -1;
-    if (!d->have_identity || d->model != 0 || d->major != 6 || d->minor != 5 || d->patch != 2)
-        return fail(d, "Expected Headless 6.5.2 identity; present=%u, model=%u, version=%u.%u.%u",
-                    d->have_identity, d->model, d->major, d->minor, d->patch);
+    if (m8rt_local_tap_supported(d->rt)) {
+        uint64_t target = m8rt_get(d->rt, M8RT_MAIN_ITERS);
+        if (target < 10000) target = 10000;
+        while (m8rt_get(d->rt, M8RT_MAIN_ITERS) < target)
+            if (slice(d, 256) < 0) return -1;
+        if (require(d, "SONG") < 0) return -1;
+        if (!d->have_identity || d->model != 0 || d->major != 6 || d->minor != 5 || d->patch != 2)
+            return fail(d, "Expected Headless 6.5.2 identity; present=%u, model=%u, version=%u.%u.%u",
+                        d->have_identity, d->model, d->major, d->minor, d->patch);
+    } else {
+        uint64_t start_cycles = m8rt_get(d->rt, M8RT_GUEST_CYCLES);
+        while (!contains(d, "SONG")) {
+            if (slice(d, 256) < 0) return -1;
+            if (m8rt_get(d->rt, M8RT_GUEST_CYCLES) - start_cycles > UINT64_C(9000000000))
+                break;
+        }
+        if (require(d, "SONG") < 0) return -1;
+        if (d->have_identity && d->model != 0)
+            return fail(d, "Expected M8 Headless identity; present=%u, model=%u, version=%u.%u.%u",
+                        d->have_identity, d->model, d->major, d->minor, d->patch);
+    }
     if (mask(d, 0) < 0) return -1;
     d->deadline = UINT64_MAX;
     return 0;

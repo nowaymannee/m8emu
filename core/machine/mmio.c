@@ -29,6 +29,11 @@
 #define DEMCR UINT32_C(0xe000edfc)
 #define CPACR UINT32_C(0xe000ed88)
 #define VTOR UINT32_C(0xe000ed08)
+#define SCB_CPUID UINT32_C(0xe000ed00)
+#define OCOTP_CFG0 UINT32_C(0x401f4410)
+#define OCOTP_CFG1 UINT32_C(0x401f4420)
+#define OCOTP_MAC0 UINT32_C(0x401f4620)
+#define OCOTP_MAC1 UINT32_C(0x401f4630)
 #define SYST_CSR UINT32_C(0xe000e010)
 #define SYST_RVR UINT32_C(0xe000e014)
 #define SYST_CVR UINT32_C(0xe000e018)
@@ -425,14 +430,14 @@ static void snvs_write(m8rt *rt, uint32_t address, uint32_t value)
 }
 
 enum { SCS_RAW,SCS_ISER,SCS_ICER,SCS_ISPR,SCS_ICPR,SCS_VTOR,
-       SCS_CSR,SCS_RVR,SCS_CVR,SCS_PLAIN };
+       SCS_CPUID,SCS_CSR,SCS_RVR,SCS_CVR,SCS_PLAIN };
 #define SCS_BANKS(offset,kind) \
     [(offset)/4]=kind,[(offset)/4+1]=kind,[(offset)/4+2]=kind,[(offset)/4+3]=kind, \
     [(offset)/4+4]=kind,[(offset)/4+5]=kind,[(offset)/4+6]=kind,[(offset)/4+7]=kind
 static const uint8_t scs_routes[SCS_SIZE/4]={
     SCS_BANKS(0x100,SCS_ISER),SCS_BANKS(0x180,SCS_ICER),
     SCS_BANKS(0x200,SCS_ISPR),SCS_BANKS(0x280,SCS_ICPR),
-    [0xd08/4]=SCS_VTOR,[0x10/4]=SCS_CSR,[0x14/4]=SCS_RVR,[0x18/4]=SCS_CVR,
+    [0xd00/4]=SCS_CPUID,[0xd08/4]=SCS_VTOR,[0x10/4]=SCS_CSR,[0x14/4]=SCS_RVR,[0x18/4]=SCS_CVR,
     [0xdfc/4]=SCS_PLAIN,[0xd88/4]=SCS_PLAIN
 };
 #undef SCS_BANKS
@@ -442,6 +447,7 @@ static uint32_t scs_read(m8rt *rt,uint32_t address)
     switch(scs_routes[(address-SCS_BASE)/4]) {
     case SCS_ISER: return rt->nvic_iser[bank];
     case SCS_ISPR: case SCS_ICPR: return rt->nvic_ispr[bank];
+    case SCS_CPUID: return UINT32_C(0x411fc272);
     case SCS_VTOR: return rt->vtor;
     case SCS_CSR: return rt->syst_csr | UINT32_C(0x10000);
     case SCS_RVR: return rt->syst_rvr;
@@ -457,6 +463,7 @@ static void scs_write(m8rt *rt,uint32_t address,uint32_t value)
     case SCS_ICER: rt->nvic_iser[bank]&=~value;return;
     case SCS_ISPR: m8rt_nvic_pending(rt,bank,rt->nvic_ispr[bank]|value);return;
     case SCS_ICPR: m8rt_nvic_pending(rt,bank,rt->nvic_ispr[bank]&~value);return;
+    case SCS_CPUID: return;
     case SCS_VTOR: rt->vtor=value;return;
     case SCS_CSR: rt->syst_csr=value;return;
     case SCS_RVR: rt->syst_rvr=value;return;
@@ -489,6 +496,13 @@ uint32_t m8rt_mmio_read(m8rt *rt, uint32_t address)
     if (a == CCM + 0x48) return 0;
     if (a >= CCM + 0x68 && a <= CCM + 0x84) return UINT32_MAX;
     if (a == DCDC_REG0) return value | UINT32_C(0x80000000);
+    if (a == OCOTP_CFG0) return UINT32_C(0x4d385254);
+    if (a == OCOTP_CFG1) return UINT32_C(0x10620001);
+    if (a == OCOTP_MAC0) return UINT32_C(0xe50a1b2c);
+    if (a == OCOTP_MAC1) return UINT32_C(0x000004e9);
+    if (a == UINT32_C(0x40394014) || a == UINT32_C(0x40398014) ||
+        a == UINT32_C(0x4039c014) || a == UINT32_C(0x403a0014))
+        return UINT32_C(0x703);
     if (a == FLEXSPI1 || a == FLEXSPI2) return value & ~UINT32_C(1);
     if (a == FLEXSPI1 + 0x14 || a == FLEXSPI2 + 0x14) return value | 1;
     if (a == FLEXSPI1 + 0x100 || a == FLEXSPI2 + 0x100) return 0;
@@ -633,6 +647,10 @@ bool m8rt_mmio_modeled(uint32_t address, bool write)
     if ((a >= ANALOG_BASE && a < ANALOG_BASE + 0x80 && !(a & 15)) ||
         a == CCM + 0x48 || (a >= CCM + 0x68 && a <= CCM + 0x84) ||
         a == DCDC_REG0 || a == FLEXSPI1 || a == FLEXSPI2 ||
+        a == SCB_CPUID || a == OCOTP_CFG0 || a == OCOTP_CFG1 ||
+        a == OCOTP_MAC0 || a == OCOTP_MAC1 ||
+        a == UINT32_C(0x40394014) || a == UINT32_C(0x40398014) ||
+        a == UINT32_C(0x4039c014) || a == UINT32_C(0x403a0014) ||
         a == FLEXSPI1 + 0x14 || a == FLEXSPI2 + 0x14 ||
         a == FLEXSPI1 + 0x100 || a == FLEXSPI2 + 0x100 || a == USBPHY_CTRL ||
         (a >= UINT32_C(0x400d8180) && a < UINT32_C(0x400d81c0)))

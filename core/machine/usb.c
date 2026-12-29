@@ -35,6 +35,7 @@
 #define ACTIVE (UINT32_C(1) << 7)
 #define TOTAL_BYTES UINT32_C(0x7fff0000)
 #define USB_PERIOD UINT32_C(150000)
+#define USB_PERIOD_1MS UINT32_C(600000)
 #define ENUM_RESET_AT UINT32_C(12000000)
 #define AUDIO_INPUT_FRAMES 16384u
 #define REG(u, offset) ((u)->regs[(offset) / 4])
@@ -50,9 +51,12 @@ struct m8rt_usb {
     uint32_t regs[0x200 / 4];
     bool written[0x200 / 4];
     uint32_t qh_base, last_cyccnt, pcm_last_drain, gpt_arm_at;
+    uint32_t pcm_in_period;
     uint64_t insns_since_rs, in_bytes, pcm_bytes;
     bool running, reset_injected, config_injected, dtr_injected;
     bool boot_done, pcm_capture, gpt_armed;
+    bool audio_tx_injected;
+    uint8_t audio_tx_if, audio_rx_if;
     m8rt_queue out;
     uint8_t audio_input[AUDIO_INPUT_FRAMES * 4];
     uint64_t audio_written, audio_read, audio_silence, audio_packets;
@@ -149,6 +153,30 @@ static uint32_t qh(m8rt_usb *u, unsigned index)
     return u->qh_base + index * 64;
 }
 
+static uint32_t ep5_in_period(m8rt *rt)
+{
+    m8rt_usb *u = rt->usb;
+    if (u->qh_base) {
+        uint32_t heads[2];
+        if (u32(rt, qh(u, 11) + 48, &heads[0], false) &&
+            u32(rt, qh(u, 11) + 8, &heads[1], false)) {
+            heads[1] &= ~UINT32_C(0x1f);
+            for (unsigned i = 0; i < 2; ++i) {
+                uint32_t dtd = heads[i], token;
+                if (dtd && dtd != 1 && !(dtd & 0x1f) &&
+                    u32(rt, dtd + 4, &token, false) && (token & ACTIVE)) {
+                    uint32_t count = (token >> 16) & 0x7fff;
+                    if (count >= 128)
+                        return USB_PERIOD_1MS;
+                    if (count > 0)
+                        return USB_PERIOD;
+                }
+            }
+        }
+    }
+    return u->pcm_in_period ? u->pcm_in_period : USB_PERIOD;
+}
+
 static void complete_in(m8rt *rt, unsigned ep)
 {
     m8rt_usb *u = rt->usb;
@@ -156,7 +184,7 @@ static void complete_in(m8rt *rt, unsigned ep)
         return;
     if (ep == 5) {
         if (!u->pcm_capture || !u->boot_done ||
-            (uint32_t)(u->last_cyccnt - u->pcm_last_drain) < USB_PERIOD)
+            (uint32_t)(u->last_cyccnt - u->pcm_last_drain) < ep5_in_period(rt))
             return;
         /* PRIME advances the phase even when the queue turns out empty. */
         u->pcm_last_drain = u->last_cyccnt;
@@ -193,6 +221,7 @@ static void complete_in(m8rt *rt, unsigned ep)
                 else if (ep == MIDI_EP && !emit_midi(rt, payload, count))
                     return;
                 else if (ep == 5) {
+                    u->pcm_in_period = count >= 128 ? USB_PERIOD_1MS : USB_PERIOD;
                     u->pcm_bytes += count;
                     m8rt_pcm_emit(rt, payload, count);
                 }
@@ -262,7 +291,7 @@ static void drain_pcm(m8rt *rt, uint32_t cycles)
     m8rt_usb *u = rt->usb;
     uint32_t dtd;
     if (!u->qh_base || !u->pcm_capture || !u->boot_done ||
-        (uint32_t)(cycles - u->pcm_last_drain) < USB_PERIOD ||
+        (uint32_t)(cycles - u->pcm_last_drain) < ep5_in_period(rt) ||
         !u32(rt, qh(u, 11) + 48, &dtd, false))
         return;
     unsigned retired = 0;
@@ -276,6 +305,7 @@ static void drain_pcm(m8rt *rt, uint32_t cycles)
             if (count && buffer && count <= 2048 && ram_buffer(buffer)) {
                 uint8_t payload[2048];
                 if (!m8rt_mem_read(rt, buffer, payload, count)) {
+                    u->pcm_in_period = count >= 128 ? USB_PERIOD_1MS : USB_PERIOD;
                     u->pcm_bytes += count;
                     m8rt_pcm_emit(rt, payload, count);
                 }
@@ -452,13 +482,47 @@ static void inject_setup(m8rt *rt, uint32_t word1, uint32_t word2)
     irq(rt);
 }
 
+static void detect_audio_interfaces(m8rt *rt)
+{
+    m8rt_usb *u = rt->usb;
+    if (u->audio_tx_if || u->audio_rx_if)
+        return;
+    const uint8_t *flash = rt->memory.flash.host;
+    size_t size = rt->memory.flash.size;
+    if (!flash || size < 16)
+        return;
+    for (size_t i = 0; i + 9 <= size; ++i) {
+        if (flash[i] != 9 || flash[i + 1] != 4 || flash[i + 3] != 1 ||
+            (flash[i + 4] != 1 && flash[i + 4] != 2) ||
+            flash[i + 5] != 1 || flash[i + 6] != 2)
+            continue;
+        uint8_t ifnum = flash[i + 2];
+        size_t pos = i + 9;
+        for (unsigned step = 0; step < 8 && pos + 2 <= size; ++step) {
+            uint8_t dlen = flash[pos], dtype = flash[pos + 1];
+            if (dlen < 2 || pos + dlen > size || dtype == 4)
+                break;
+            if (dtype == 5 && (dlen == 7 || dlen == 9)) {
+                if (flash[pos + 2] == 0x85 && !u->audio_tx_if)
+                    u->audio_tx_if = ifnum;
+                else if (flash[pos + 2] == 0x05 && !u->audio_rx_if)
+                    u->audio_rx_if = ifnum;
+            }
+            pos += dlen;
+        }
+        if (u->audio_tx_if && u->audio_rx_if)
+            break;
+    }
+}
+
 static void poll_enum(m8rt *rt, uint32_t cycles)
 {
     m8rt_usb *u = rt->usb;
     /* DTR is injected only after reset and configuration. No further setup
      * request is due until the host changes the audio interface setting.
      * Descriptor scans still run: guest RAM can change without PRIME. */
-    if (u->dtr_injected && u->audio_interface_setting == u->audio_enabled)
+    bool need_tx = !rt->profile.has_hooks && u->pcm_capture && !u->audio_tx_injected;
+    if (u->dtr_injected && !need_tx && u->audio_interface_setting == u->audio_enabled)
         return;
     if (!u->running)
         return;
@@ -479,11 +543,18 @@ static void poll_enum(m8rt *rt, uint32_t cycles)
         u->dtr_injected = true;
         inject_setup(rt, UINT32_C(0x00032221), 0);
     }
+    if (u->dtr_injected && need_tx && u->qh_base && !(REG(u, ENDPTSETUPSTAT) & 1)) {
+        detect_audio_interfaces(rt);
+        u->audio_tx_injected = true;
+        if (u->audio_tx_if)
+            inject_setup(rt, UINT32_C(0x00010b01), u->audio_tx_if);
+    }
     if (u->dtr_injected && u->qh_base && !(REG(u, ENDPTSETUPSTAT) & 1) &&
         u->audio_interface_setting != u->audio_enabled) {
-        /* Interface 4 is host-to-device audio in the pinned descriptors. */
+        detect_audio_interfaces(rt);
+        uint32_t rx_if = u->audio_rx_if ? u->audio_rx_if : 4u;
         u->audio_interface_setting = u->audio_enabled;
-        inject_setup(rt, u->audio_enabled ? UINT32_C(0x00010b01) : UINT32_C(0x00000b01), 4);
+        inject_setup(rt, u->audio_enabled ? UINT32_C(0x00010b01) : UINT32_C(0x00000b01), rx_if);
     }
 }
 
@@ -516,9 +587,12 @@ void m8rt_usb_reset(m8rt *rt)
     memset(u->regs, 0, sizeof(u->regs));
     memset(u->written, 0, sizeof(u->written));
     u->qh_base = u->last_cyccnt = u->pcm_last_drain = u->gpt_arm_at = 0;
+    u->pcm_in_period = 0;
     u->insns_since_rs = u->in_bytes = u->pcm_bytes = 0;
     u->running = u->reset_injected = u->config_injected = u->dtr_injected = false;
     u->boot_done = u->gpt_armed = u->audio_interface_setting = false;
+    u->audio_tx_injected = false;
+    u->audio_tx_if = u->audio_rx_if = 0;
     u->out.len = u->out.head = 0;
     u->audio_last_packet = u->audio_fraction = 0;
     u->midi_in_head = u->midi_in_count = 0;
@@ -747,8 +821,9 @@ uint32_t m8rt_usb_deadline(m8rt *rt)
             distance = timer_distance;
     }
     if (u->pcm_capture && u->qh_base) {
+        uint32_t period = u->pcm_in_period ? u->pcm_in_period : USB_PERIOD;
         uint32_t elapsed = now - u->pcm_last_drain;
-        uint32_t pcm_distance = elapsed >= USB_PERIOD ? 0 : USB_PERIOD - elapsed;
+        uint32_t pcm_distance = elapsed >= period ? 0 : period - elapsed;
         if (pcm_distance < distance)
             distance = pcm_distance;
     }
@@ -896,6 +971,7 @@ void m8rt_session_usb(m8rt *rt,m8_session_io *c) {
     S32(u->midi_out_head);
     S32(u->midi_out_count);
     S32(u->midi_read_offset);
+    if(c->pass==2) { u->pcm_in_period=0; u->audio_tx_injected=true; u->audio_tx_if=u->audio_rx_if=0; }
     if(c->pass==2 && (u->audio_written<u->audio_read || u->audio_written-u->audio_read>AUDIO_INPUT_FRAMES ||
        u->midi_in_head>=MIDI_CAP || u->midi_out_head>=MIDI_CAP || u->midi_in_count>MIDI_CAP ||
        u->midi_out_count>MIDI_CAP || u->midi_read_offset>3))c->result=M8RT_SESSION_INVALID;

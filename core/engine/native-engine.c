@@ -672,7 +672,7 @@ event_dispatch:;
 #ifdef M8RT_INTERPRETER
         if(rt->native.interpret_only && rt->native.jit && !rt->native.arch.itstate &&
            !m8_jit_is_hook_pc(rt->native.jit,pc)) {
-            uint32_t jit_budget=rt->profile.has_hooks?8192u:
+            uint32_t jit_budget=(rt->profile.has_hooks || rt->irq_nest)?8192u:
                 (uint32_t)(2048u-(rt->generic_tick_steps<2048u?rt->generic_tick_steps:0u));
             uint64_t jit_exec=0;
             int jrc=m8_jit_run(rt->native.jit,&rt->native.cpu,&rt->native.arch,
@@ -681,7 +681,7 @@ event_dispatch:;
                 rt->native.stats.region_calls++;
                 rt->native.stats.region_guest+=jit_exec;
                 rt->native.portable_guest+=jit_exec;
-                if(!rt->profile.has_hooks) {
+                if(!rt->profile.has_hooks && !rt->irq_nest) {
                     rt->generic_tick_steps+=jit_exec;
                     if(rt->generic_tick_steps>=2048u) {
                         rt->generic_tick_steps=0;
@@ -794,7 +794,7 @@ event_dispatch:;
 #endif
         if(result) {if(!rt->fatal) m8rt_fail(rt,"native execution fault pc=%08x next=%08x result=%d",pc,rt->native.cpu.r[15],result);return UC_ERR_EXCEPTION;}
         m8rt_native_completed(rt);
-        if(!rt->profile.has_hooks && ++rt->generic_tick_steps>=2048u) {
+        if(!rt->profile.has_hooks && !rt->irq_nest && ++rt->generic_tick_steps>=2048u) {
             rt->generic_tick_steps=0;
             m8rt_native_generic_tick(rt);
         }
