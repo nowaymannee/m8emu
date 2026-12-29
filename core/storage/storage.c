@@ -5,7 +5,19 @@
 #include <stdarg.h>
 #include <inttypes.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
+
+#define SD_CACHE_SLOTS 16u
+#define SD_CACHE_SHIFT 16u
+#define SD_CACHE_BLOCK (1u << SD_CACHE_SHIFT)
+
+typedef struct {
+    bool valid;
+    uint64_t block_idx;
+    uint8_t data[SD_CACHE_BLOCK];
+} sd_cache_slot;
 
 #define SD_LO UINT32_C(0x402c0000)
 #define SD_HI UINT32_C(0x402c8000)
@@ -56,6 +68,9 @@ struct m8rt_sd {
     size_t image_size;
     uint64_t *page_revision; /* Rebuilt host cache, one stamp per 64 KiB. */
     FILE *private_file;
+    bool direct_io;
+    int direct_fd;
+    sd_cache_slot *cache;
     sd_controller controller[SD_CONTROLLERS];
     uint64_t pio_words, started, completed, cancelled, errors, pending, bytes_accepted, image_revision;
     bool read_only, fault_armed, image_borrowed;
@@ -244,14 +259,94 @@ static void complete_cmd6_dma(m8rt *rt, uint32_t base, uint32_t arg)
         c->guard = true; c->guard_cmd = 6; c->guard_arg = arg;
     }
 }
+static void direct_read(m8rt_sd *sd, size_t offset, uint8_t *dst, size_t n)
+{
+    if (!n || !sd->image_size) return;
+    offset %= sd->image_size;
+    while (n) {
+        uint64_t block_idx = (uint64_t)(offset >> SD_CACHE_SHIFT);
+        size_t in_block = offset & (SD_CACHE_BLOCK - 1u);
+        size_t chunk = SD_CACHE_BLOCK - in_block;
+        size_t to_end = sd->image_size - offset;
+        if (chunk > to_end) chunk = to_end;
+        if (chunk > n) chunk = n;
+
+        sd_cache_slot *slot = &sd->cache[block_idx & (SD_CACHE_SLOTS - 1u)];
+        if (!slot->valid || slot->block_idx != block_idx) {
+            size_t block_off = (size_t)(block_idx << SD_CACHE_SHIFT);
+            size_t want = sd->image_size - block_off;
+            if (want > SD_CACHE_BLOCK) want = SD_CACHE_BLOCK;
+            size_t got = 0;
+            while (got < want) {
+                ssize_t r = pread(sd->direct_fd, slot->data + got, want - got,
+                                  (off_t)(block_off + got));
+                if (r < 0) {
+                    if (errno == EINTR) continue;
+                    break;
+                }
+                if (r == 0) break;
+                got += (size_t)r;
+            }
+            if (got < want) memset(slot->data + got, 0, want - got);
+            slot->block_idx = block_idx;
+            slot->valid = true;
+        }
+        memcpy(dst, slot->data + in_block, chunk);
+        dst += chunk;
+        n -= chunk;
+        offset = (offset + chunk) % sd->image_size;
+    }
+}
+static void direct_write(m8rt_sd *sd, size_t offset, const uint8_t *src, size_t n)
+{
+    if (!n || !sd->image_size) return;
+    offset %= sd->image_size;
+    while (n) {
+        size_t chunk = sd->image_size - offset;
+        if (chunk > n) chunk = n;
+        size_t wrote = 0;
+        while (wrote < chunk) {
+            ssize_t w = pwrite(sd->direct_fd, src + wrote, chunk - wrote,
+                               (off_t)(offset + wrote));
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (w == 0) break;
+            wrote += (size_t)w;
+        }
+        /* Keep any cached 64 KiB slots coherent (write-through). */
+        size_t pos = offset;
+        size_t rem = chunk;
+        while (rem) {
+            uint64_t block_idx = (uint64_t)(pos >> SD_CACHE_SHIFT);
+            size_t in_block = pos & (SD_CACHE_BLOCK - 1u);
+            size_t part = SD_CACHE_BLOCK - in_block;
+            if (part > rem) part = rem;
+            sd_cache_slot *slot = &sd->cache[block_idx & (SD_CACHE_SLOTS - 1u)];
+            if (slot->valid && slot->block_idx == block_idx) {
+                memcpy(slot->data + in_block, src + (pos - offset), part);
+            }
+            pos += part;
+            rem -= part;
+        }
+        src += chunk;
+        n -= chunk;
+        offset = (offset + chunk) % sd->image_size;
+    }
+}
 static void image_write(m8rt_sd *sd, size_t offset, const uint8_t *src, size_t n)
 {
     if (n) sd->image_revision++;
     while (n) {
         size_t part = sd->image_size - offset;
         if (part > n) part = n;
-        memcpy(sd->image + offset, src, part);
-        if(part&&sd->page_revision)for(size_t page=offset/65536;page<=(offset+part-1)/65536;page++)sd->page_revision[page]=sd->image_revision;
+        if (sd->direct_io) {
+            direct_write(sd, offset, src, part);
+        } else {
+            memcpy(sd->image + offset, src, part);
+            if(part&&sd->page_revision)for(size_t page=offset/65536;page<=(offset+part-1)/65536;page++)sd->page_revision[page]=sd->image_revision;
+        }
         src += part; n -= part; offset = 0;
     }
 }
@@ -381,7 +476,35 @@ int m8rt_sd_init(m8rt *rt, const char *path)
 {
     m8rt_sd *sd = calloc(1, sizeof(*sd));
     if (!sd) return -1;
+    sd->direct_fd = -1;
     rt->sd = sd;
+    if (path) {
+        struct stat st;
+        if (stat(path, &st) != 0 || st.st_size <= 0 || (uintmax_t)st.st_size > SIZE_MAX) {
+            m8rt_sd_destroy(rt);
+            return -1;
+        }
+        const char *direct_env = getenv("M8_SD_DIRECT");
+        bool use_direct = (direct_env && direct_env[0] == '1')
+            || ((uint64_t)st.st_size > UINT64_C(128) * 1024 * 1024);
+#ifdef __ANDROID__
+        use_direct = true;
+#endif
+        if (use_direct) {
+            int fd = open(path, O_RDWR | O_CLOEXEC);
+            if (fd < 0) {
+                fd = open(path, O_RDONLY | O_CLOEXEC);
+                if (fd < 0) { m8rt_sd_destroy(rt); return -1; }
+                sd->read_only = true;
+            }
+            sd->cache = calloc(SD_CACHE_SLOTS, sizeof(sd_cache_slot));
+            if (!sd->cache) { close(fd); m8rt_sd_destroy(rt); return -1; }
+            sd->direct_io = true;
+            sd->direct_fd = fd;
+            sd->image_size = (size_t)st.st_size;
+            return 0;
+        }
+    }
     sd->private_file = tmpfile();
     if (!sd->private_file) { m8rt_sd_destroy(rt); return -1; }
     size_t n = 4u * 1024 * 1024;
@@ -411,6 +534,14 @@ int m8rt_sd_init(m8rt *rt, const char *path)
 void m8rt_sd_destroy(m8rt *rt)
 {
     if (!rt->sd) return;
+    if (rt->sd->direct_io) {
+        if (rt->sd->direct_fd >= 0) {
+            (void)fsync(rt->sd->direct_fd);
+            close(rt->sd->direct_fd);
+            rt->sd->direct_fd = -1;
+        }
+        free(rt->sd->cache);
+    }
     if(!rt->sd->image_borrowed)free(rt->sd->image);
     free(rt->sd->page_revision);
     if (rt->sd->private_file) fclose(rt->sd->private_file);
@@ -433,7 +564,7 @@ bool m8rt_sd_datport_read_quiet(m8rt *rt, uint32_t addr, uint32_t size)
         || st->words_left >= st->words_per_block
         || st->blksize % 4 || st->words_per_block != st->blksize / 4
         || (st->infinite ? st->blkcnt != 0 : st->blocks_left <= 0)
-        || !sd->image || st->ptr >= sd->image_size
+        || (!sd->image && !sd->direct_io) || st->ptr >= sd->image_size
         || sd->image_size - st->ptr < 4) return false;
     /* DATPORT consumes one PIO word even when the command's DMA metadata or
      * current MIX_DMAEN bit is set. Neither selects a DMA action in sd_read;
@@ -471,7 +602,8 @@ uint32_t m8rt_sd_read(m8rt *rt, uint32_t addr)
             size_t ptr = st->ptr % rt->sd->image_size;
             size_t count = rt->sd->image_size - ptr;
             if (count > 4) count = 4;
-            memcpy(bytes, rt->sd->image + ptr, count);
+            if (rt->sd->direct_io) direct_read(rt->sd, ptr, bytes, count);
+            else memcpy(bytes, rt->sd->image + ptr, count);
             word = m8rt_le32(bytes);
             st->ptr = (st->ptr + 4) % rt->sd->image_size;
         }
@@ -534,11 +666,19 @@ void m8rt_sd_write(m8rt *rt, uint32_t addr, uint32_t value)
             sd_raw_write(rt, base + 0x1c, 0x0955012a); break;
         case 3: sd_raw_write(rt, base + 0x10, 0x45670000); break;
         case 7: case 13: case 16: sd_raw_write(rt, base + 0x10, 0x900); break;
-        case 9:
+        case 9: {
+            uint32_t w1 = 0x5b590000u, w2 = 0x3fff7f80u;
+            if (rt->sd->image_size > (size_t)8 * 1024 * 1024 * 1024) {
+                uint64_t c_size = (uint64_t)((rt->sd->image_size + 524287u) / 524288u) - 1u;
+                if (c_size > 0x3fffffu) c_size = 0x3fffffu;
+                w1 = 0x5b590000u | (uint32_t)((c_size >> 16) & 0x3fu);
+                w2 = (uint32_t)((c_size & 0xffffu) << 16) | 0x7f80u;
+            }
             sd_raw_write(rt, base + 0x10, 0x400e0032);
-            sd_raw_write(rt, base + 0x14, 0x5b590000);
-            sd_raw_write(rt, base + 0x18, 0x3fff7f80);
+            sd_raw_write(rt, base + 0x14, w1);
+            sd_raw_write(rt, base + 0x18, w2);
             sd_raw_write(rt, base + 0x1c, 0x0a400000); break;
+        }
         case 17: case 18:
             sd_raw_write(rt, base + 0x10, 0x900);
             transfer_start(rt, base, arg, cmd, value, false);
@@ -603,6 +743,16 @@ int m8rt_sd_replace_image(m8rt *rt, const void *data, size_t n)
     uint64_t *stamps=malloc(pages*sizeof *stamps);
     if(!stamps){free(replacement);return -1;}
     for(size_t i=0;i<pages;i++)stamps[i]=rt->sd->image_revision+1;
+    if (rt->sd->direct_io) {
+        if (rt->sd->direct_fd >= 0) {
+            (void)fsync(rt->sd->direct_fd);
+            close(rt->sd->direct_fd);
+            rt->sd->direct_fd = -1;
+        }
+        free(rt->sd->cache);
+        rt->sd->cache = NULL;
+        rt->sd->direct_io = false;
+    }
     memcpy(replacement, data, n);
     free(rt->sd->page_revision);rt->sd->page_revision=stamps;
     if(!rt->sd->image_borrowed)free(rt->sd->image);
@@ -610,18 +760,23 @@ int m8rt_sd_replace_image(m8rt *rt, const void *data, size_t n)
     rt->sd->image_revision++;
     return 0;
 }
+int m8rt_sd_is_direct(m8rt *rt) { return rt && rt->sd && rt->sd->direct_io ? 1 : 0; }
 uint64_t m8rt_sd_image_revision(m8rt *rt) { return rt && rt->sd ? rt->sd->image_revision : 0; }
 size_t m8rt_sd_image_size(m8rt *rt) { return rt && rt->sd ? rt->sd->image_size : 0; }
 int m8rt_sd_copy_image(m8rt *rt, void *out, size_t n)
 {
     if (!rt || !rt->sd || rt->in_emu || !out || n != rt->sd->image_size) return -1;
-    memcpy(out, rt->sd->image, n); return 0;
+    if (rt->sd->direct_io) direct_read(rt->sd, 0, out, n);
+    else memcpy(out, rt->sd->image, n);
+    return 0;
 }
 int m8rt_sd_read_image(m8rt *rt, size_t offset, void *out, size_t n)
 {
     if (!rt || !rt->sd || rt->in_emu || !out
         || offset > rt->sd->image_size || n > rt->sd->image_size - offset) return -1;
-    memcpy(out, rt->sd->image + offset, n); return 0;
+    if (rt->sd->direct_io) direct_read(rt->sd, offset, out, n);
+    else memcpy(out, rt->sd->image + offset, n);
+    return 0;
 }
 int m8rt_sd_set_read_only(m8rt *rt, int enabled)
 {
@@ -640,6 +795,16 @@ int m8rt_sd_flush(m8rt *rt)
 {
     if (!rt || !rt->sd || rt->in_emu) return -1;
     m8rt_sd *sd = rt->sd;
+    if (sd->direct_io) {
+        if (sd->direct_fd >= 0 && fsync(sd->direct_fd)) {
+#ifdef __ANDROID__
+            if (errno != EINVAL && errno != ENOTSUP && errno != EOPNOTSUPP) return -1;
+#else
+            return -1;
+#endif
+        }
+        return 0;
+    }
     if (fseek(sd->private_file, 0, SEEK_SET)
         || fwrite(sd->image, 1, sd->image_size, sd->private_file) != sd->image_size
         || fflush(sd->private_file)

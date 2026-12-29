@@ -173,6 +173,12 @@ int m8_card_save(m8_card *card, m8rt *runtime)
     if (card->failed) return -1;
     card->failed = 1; /* A publication failure is terminal; never replay it. */
     if (m8_card_read_only(card)) return fail(card, "Card is read-only: %s", m8_card_path(card));
+    if (m8rt_sd_is_direct(runtime)) {
+        if (m8rt_sd_flush(runtime))
+            return fail(card, "Card flush failed: %s", m8_card_path(card));
+        card->saved = 1; card->failed = 0; card->error[0] = 0;
+        return 0;
+    }
     if (m8rt_sd_prepare_export(runtime, 1))
         return fail(card, "Card save refused: %s", m8rt_error(runtime));
     size_t size = m8rt_sd_image_size(runtime);

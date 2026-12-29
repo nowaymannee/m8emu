@@ -70,6 +70,7 @@ int m8_checkpoint_open(m8_session *s,m8_card *card,m8rt *(*fresh)(void *),void *
     m8_checkpoint *p=calloc(1,sizeof *p);if(!p)return -1;
     s->checkpoint=p;p->card=card;m8_display_init(&p->screen);p->last_input_ns=SDL_GetTicksNS();p->changes=1;
     if(!restore||!card||m8_card_read_only(card))return 0;
+    if(s->rt&&m8rt_sd_is_direct(s->rt)){p->card=NULL;return 0;}
     void *bytes=NULL;size_t n=0;int loaded=m8_card_session_load(card,&bytes,&n);
     if(loaded) {if(loaded<0)snprintf(p->error,sizeof p->error,"%s",m8_card_error(card));return 0;}
     m8rt_session_error error={0};m8rt_session_section section,sd,nor;
@@ -113,6 +114,7 @@ int m8_checkpoint_feed(m8_session *s,const void *bytes,size_t n) {
 }
 int m8_checkpoint_seed(m8_session *s) {
     m8_checkpoint *p=s->checkpoint;if(!p||!p->card||m8_card_read_only(p->card))return 0;
+    if(s->rt&&m8rt_sd_is_direct(s->rt))return 0;
     m8rt_session_error error={0};m8rt_session_raw *seed=NULL;
     int result=m8rt_session_raw_seed(s->rt,&seed,&error);
     if(result){snprintf(p->error,sizeof p->error,"Media seed refused (%d): %s",result,error.predicate?error.predicate:"media");return -1;}
@@ -136,6 +138,7 @@ int m8_checkpoint_idle(const m8_checkpoint *p,uint64_t now) {
 }
 m8rt_session_result m8_checkpoint_save(m8_session *s,int force) {
     m8_checkpoint *p=s->checkpoint;if(!p||!p->card||m8_card_read_only(p->card))return M8RT_SESSION_OK;
+    if(s->rt&&m8rt_sd_is_direct(s->rt))return M8RT_SESSION_OK;
     finish_store(p,force==2);if(p->store_job)return M8RT_SESSION_OK;
     uint64_t now=SDL_GetTicksNS(),sd=m8rt_sd_image_revision(s->rt),nor=m8rt_nor_image_revision(s->rt);
     if(sd!=p->sd_revision||nor!=p->nor_revision){++p->changes;p->sd_revision=sd;p->nor_revision=nor;}

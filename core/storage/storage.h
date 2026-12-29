@@ -23,4 +23,5 @@ int m8rt_sd_set_write_fault(m8rt *rt, int enabled, uint64_t after_bytes);
 size_t m8rt_sd_snapshot_json(m8rt *rt, char *out, size_t n);
 int m8rt_sd_flush(m8rt *rt);
 int m8rt_sd_abort_read(m8rt *rt);
+int m8rt_sd_is_direct(m8rt *rt);
 #endif

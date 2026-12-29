@@ -32,6 +32,7 @@ Verified without per-version symbol patches across five major Teensy 4.1 Headles
 ### Android (`arm64-v8a`) Port
 - Standalone native APK bundling `libSDL3.so`, `libm8rt.so`, and `libmain.so` (`minSdk 29`, `targetSdk 35`, `-O3 -flto=thin`).
 - `48 kHz` low-latency AAudio FastMixer output (`burst 256`).
+- Direct file-backed SD card storage (`pread`/`pwrite` + `1 MiB` 16×64 KiB write-through cache) — multi-GB FAT32 `card.img` images (up to 32 GiB) use ~1 MiB of RAM instead of loading the entire card into memory, with instant pause/exit and no multi-GB session dumps.
 - Android USB MIDI hot-plug support (`AMidi`).
 - Pure-black fullscreen display with dirty-only rendering and background checkpoint pause/resume.
 - Theme-matched letterbox bars and Android status/navigation bar tinting via `0x8001` (with automatic light/dark system bar icons and a toggle in Settings).
@@ -75,7 +76,7 @@ Input assumes a physical QWERTY keyboard (there is no on-screen touch keypad ove
 
 ## Install
 
-Grab the signed firmware-free `arm64-v8a` APK from [Releases](https://github.com/nowaymannee/m8emu/releases/tag/v0.4.0-android.5).
+Grab the signed firmware-free `arm64-v8a` APK from [Releases](https://github.com/nowaymannee/m8emu/releases/tag/v0.4.0-android.6).
 
 If upgrading from a debug-signed build, back up `card.img` and uninstall the debug APK first (different signing key).
 
