@@ -1,8 +1,8 @@
 # m8emu (Android & Multi-Firmware Proof of Concept)
 
-Independent proof-of-concept fork of [karimkfoure/m8emu](https://github.com/karimkfoure/m8emu) built specifically to run Dirtywave M8 Headless firmware on **Android (`arm64-v8a`)** and boot **any Teensy 4.1 M8 Headless release** without hardcoded firmware symbols or bundled binaries.
+Independent proof-of-concept fork of [karimkfoure/m8emu](https://github.com/karimkfoure/m8emu) built specifically for **Android physical-keyboard phones (`arm64-v8a`)** to run Dirtywave M8 Headless firmware fullscreen with **any Teensy 4.1 M8 Headless release** — no hardcoded firmware symbols, no bundled binaries, and no on-screen touch keypad.
 
-Not affiliated with Dirtywave.
+Designed and tuned around physical QWERTY devices (tested on the Unihertz Titan 2). Not affiliated with Dirtywave.
 
 ## Bring Your Own Firmware
 
@@ -46,7 +46,9 @@ Verified without per-version symbol patches across five major Teensy 4.1 Headles
 - Thread-mode-gated generic tick pumping with a 2 CPI startup clock while SAI eDMA is armed prior to first CDC output.
 - Adaptive USB Audio EP5 IN isochronous period (`250 µs` for v6.x 44/48-byte packets vs `1.0 ms` for v2–v5 172/180-byte packets) and descriptor-driven `SET_INTERFACE(alt=1)` on UAC1/UAC2 AudioStreaming interfaces.
 
-## Controls (Physical QWERTY / Unihertz Titan 2)
+## Controls (Keyboard Phones / Unihertz Titan 2)
+
+Input assumes a physical QWERTY keyboard (there is no on-screen touch keypad overlay).
 
 | M8 Button | Keys |
 | --- | --- |
