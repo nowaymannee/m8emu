@@ -11,6 +11,20 @@
 #include <amidi/AMidi.h>
 #include <jni.h>
 #include <pthread.h>
+#include <stdatomic.h>
+#include "render_platform.h"
+
+static _Atomic int g_android_keypad_req = -1;
+static _Atomic int g_android_theme_req = -1;
+static _Atomic int g_android_redraw_req = 0;
+static _Atomic int g_android_quit_req = 0;
+
+void m8_android_consume_control(int *keypad_visible, int *keypad_theme, bool *redraw, bool *quit) {
+    if (keypad_visible) *keypad_visible = atomic_exchange(&g_android_keypad_req, -1);
+    if (keypad_theme) *keypad_theme = atomic_exchange(&g_android_theme_req, -1);
+    if (redraw) *redraw = atomic_exchange(&g_android_redraw_req, 0) != 0;
+    if (quit) *quit = atomic_exchange(&g_android_quit_req, 0) != 0;
+}
 
 #define MIDI_RING_CAP 512u
 #define MIDI_MSG_MAX 256u
@@ -234,6 +248,33 @@ JNIEXPORT void JNICALL Java_com_m8emu_app_M8Activity_nativeDetachMidiDevice(JNIE
     pthread_mutex_lock(&g_midi_lock);
     detach_locked();
     pthread_mutex_unlock(&g_midi_lock);
+}
+
+JNIEXPORT void JNICALL Java_com_m8emu_app_M8Activity_nativeSetKeypadVisible(JNIEnv *env, jclass cls, jboolean visible) {
+    (void)env;
+    (void)cls;
+    atomic_store(&g_android_keypad_req, visible ? 1 : 0);
+}
+
+JNIEXPORT void JNICALL Java_com_m8emu_app_M8Activity_nativeSetKeypadTheme(JNIEnv *env, jclass cls, jint theme) {
+    (void)env;
+    (void)cls;
+    if (theme >= 0 && theme < 5) {
+        atomic_store(&g_android_theme_req, (int)theme);
+    }
+}
+
+JNIEXPORT void JNICALL Java_com_m8emu_app_M8Activity_nativeSetThemeBars(JNIEnv *env, jclass cls, jboolean enabled) {
+    (void)env;
+    (void)cls;
+    m8_android_set_theme_bars(enabled != 0);
+    atomic_store(&g_android_redraw_req, 1);
+}
+
+JNIEXPORT void JNICALL Java_com_m8emu_app_M8Activity_nativeRequestQuit(JNIEnv *env, jclass cls) {
+    (void)env;
+    (void)cls;
+    atomic_store(&g_android_quit_req, 1);
 }
 
 m8_host_midi *m8_host_midi_open(const char *client_name, char *error, size_t error_capacity) {

@@ -34,7 +34,9 @@ Verified without per-version symbol patches across five major Teensy 4.1 Headles
 - `48 kHz` low-latency AAudio FastMixer output (`burst 256`).
 - Android USB MIDI hot-plug support (`AMidi`).
 - Pure-black fullscreen display with dirty-only rendering and background checkpoint pause/resume.
-- Theme-matched letterbox bars and Android status/navigation bar tinting via `0x8001` (with automatic light/dark system bar icons).
+- Theme-matched letterbox bars and Android status/navigation bar tinting via `0x8001` (with automatic light/dark system bar icons and a toggle in Settings).
+- Native Android **Settings** menu (`Back` / `ESC` / footer `> settings <`): toggle on-screen multi-touch keypad, cycle the 5 keypad skins, toggle theme-matched bars, switch/migrate SD card folder, swap firmware, cold-boot reset, and clean quit.
+- Smart keypad default: stays pure fullscreen on physical QWERTY keyboard phones and automatically enables the multi-touch on-screen keypad on touchscreen-only slab phones.
 
 ### Native ARM64 Thumb-2 JIT & Scheduler Tuning
 - Firmware-agnostic basic-block Thumb-2 → ARM64 JIT with direct block chaining and a block-local VFP register cache.
@@ -73,7 +75,7 @@ Input assumes a physical QWERTY keyboard (there is no on-screen touch keypad ove
 
 ## Install
 
-Grab the signed firmware-free `arm64-v8a` APK from [Releases](https://github.com/nowaymannee/m8emu/releases/tag/v0.4.0-android.3).
+Grab the signed firmware-free `arm64-v8a` APK from [Releases](https://github.com/nowaymannee/m8emu/releases/tag/v0.4.0-android.4).
 
 If upgrading from a debug-signed build, back up `card.img` and uninstall the debug APK first (different signing key).
 

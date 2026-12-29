@@ -18,4 +18,12 @@
     <string name="storage_folder_error_title">Folder Not Usable</string>
     <string name="storage_folder_error_message">That folder is not directly writable local storage. Pick a folder on internal storage or an SD card.</string>
     <string name="storage_folder_retry">Choose Again</string>
+    <string name="settings_title">M8Emu Settings</string>
+    <string name="settings_close">Close</string>
+    <string name="reset_confirm_title">Reset / Cold Boot?</string>
+    <string name="reset_confirm_message">This saves card.img, clears the session snapshot, and cold-boots the M8 firmware. Unsaved edits inside M8 will be lost.</string>
+    <string name="reset_confirm_ok">Cold Boot</string>
+    <string name="reset_confirm_cancel">Cancel</string>
+    <string name="about_title">About M8Emu</string>
+    <string name="about_ok">OK</string>
 </resources>

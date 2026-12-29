@@ -4,6 +4,7 @@
 #undef SDL_RenderTexture
 #undef SDL_RenderPresent
 #undef SDL_SetWindowSize
+#include <stdlib.h>
 #include <string.h>
 #ifdef __APPLE__
 #include "native_window.h"
@@ -123,10 +124,15 @@ void m8_keypad_window_open(m8_keypad_window *pad,SDL_Window *display,int choice,
     pad->screen_aspect=h>0?(float)w/h:1.5f;
     m8_render_embed(pad->renderer);
 #ifdef __ANDROID__
-    (void)choice;
-    pad->controls_visible=false;
-    pad->footer_ratio=0;
-    m8_render_chrome(0,0);
+    const char *env_kp = getenv("M8_ANDROID_KEYPAD");
+    bool visible = choice >= 0 ? choice != 0 : (env_kp && env_kp[0] == '1');
+    const char *env_theme = getenv("M8_ANDROID_KEYPAD_THEME");
+    if (env_theme && env_theme[0] >= '0' && env_theme[0] <= '4') {
+        pad->theme = (M8KeypadTheme)(env_theme[0] - '0');
+    }
+    pad->controls_visible = visible;
+    pad->footer_ratio = 0;
+    m8_render_chrome(0, 0);
 #else
     bool visible=choice>=0?choice!=0:pad->preferences.controls;
     float key_ratio=visible?(float)M8_KEYPAD_HEIGHT/M8_KEYPAD_WIDTH:0;
@@ -171,9 +177,9 @@ void m8_keypad_window_open(m8_keypad_window *pad,SDL_Window *display,int choice,
 }
 void m8_keypad_window_visible(m8_keypad_window *pad,bool visible) {
 #ifdef __ANDROID__
-    (void)visible;
-    if(!pad->window)return;
-    pad->controls_visible=false;
+    if(!pad->window||visible==pad->controls_visible)return;
+    m8_keypad_window_release(pad);
+    pad->controls_visible=visible;
     pad->dirty=true;
 #else
     if(!pad->window||visible==pad->controls_visible)return;
@@ -380,8 +386,12 @@ bool m8_keypad_window_draw(m8_keypad_window *pad,uint8_t external_held) {
         scale=ui->display_scale;
     } else {
         SDL_SetRenderClipRect(renderer,NULL);
-        SDL_Color bg=m8_render_background_color();
-        SDL_SetRenderDrawColor(renderer,bg.r,bg.g,bg.b,255);
+        if (m8_render_theme_bars_enabled()) {
+            SDL_Color bg=m8_render_background_color();
+            SDL_SetRenderDrawColor(renderer,bg.r,bg.g,bg.b,255);
+        } else {
+            SDL_SetRenderDrawColor(renderer,0,0,0,255);
+        }
         SDL_RenderClear(renderer);
     }
     pad->screen_aspect=screen_aspect(pad);

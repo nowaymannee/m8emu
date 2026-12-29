@@ -1157,6 +1157,14 @@ int main(int argc, char **argv) {
                 android_render_dirty = true;
             }
             if (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) {
+                if (event.key.scancode == SDL_SCANCODE_AC_BACK || event.key.scancode == SDL_SCANCODE_ESCAPE) {
+                    if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat) {
+                        m8_desktop_release(&keypad, &ctx);
+                        android_shift_mask = 0;
+                        SDL_SendAndroidMessage(0x8002, 0);
+                    }
+                    continue;
+                }
                 unsigned shift_bit = 0;
                 if (event.key.scancode == SDL_SCANCODE_LSHIFT) shift_bit = 1u;
                 else if (event.key.scancode == SDL_SCANCODE_V) shift_bit = 2u;
@@ -1195,6 +1203,28 @@ int main(int argc, char **argv) {
             SDL_AppResult ev = SDL_AppEvent(&ctx, &event);
             if (ev != SDL_APP_CONTINUE) ctx.app_state = QUIT;
         }
+#ifdef __ANDROID__
+        {
+            int kp_vis = -1, kp_theme = -1;
+            bool redraw_req = false, quit_req = false;
+            m8_android_consume_control(&kp_vis, &kp_theme, &redraw_req, &quit_req);
+            if (kp_vis >= 0) {
+                m8_keypad_window_visible(&keypad, kp_vis != 0);
+                android_render_dirty = true;
+            }
+            if (kp_theme >= 0) {
+                m8_keypad_window_theme(&keypad, (M8KeypadTheme)kp_theme);
+                android_render_dirty = true;
+            }
+            if (redraw_req) {
+                keypad.dirty = true;
+                android_render_dirty = true;
+            }
+            if (quit_req) {
+                ctx.app_state = QUIT;
+            }
+        }
+#endif
         if(m8_desktop_session_update(&desktop,&settings,&ctx,worker,rendered))ctx.app_state=QUIT;
         if (lost_focus && !m8_keypad_window_focused(&keypad)) {
             m8_desktop_release(&keypad,&ctx);

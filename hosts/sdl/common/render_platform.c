@@ -5,6 +5,8 @@ static bool force_fullscreen;
 static SDL_Renderer *embedded_renderer;
 static SDL_Texture *screen_texture;
 static SDL_Color background_color = {0, 0, 0, 255};
+static bool theme_bars_initialized = false;
+static bool theme_bars_enabled = true;
 static float chrome_keys, chrome_footer;
 static uint64_t presents;
 static int requested_vsync = -1;
@@ -97,6 +99,20 @@ SDL_Texture *m8_render_screen_texture(SDL_Renderer *renderer) {
 SDL_Color m8_render_background_color(void) {
     return background_color;
 }
+bool m8_render_theme_bars_enabled(void) {
+    if (!theme_bars_initialized) {
+        const char *env = SDL_getenv("M8_ANDROID_THEME_BARS");
+        if (env && env[0] == '0') theme_bars_enabled = false;
+        theme_bars_initialized = true;
+    }
+    return theme_bars_enabled;
+}
+#ifdef __ANDROID__
+void m8_android_set_theme_bars(bool enabled) {
+    theme_bars_enabled = enabled;
+    theme_bars_initialized = true;
+}
+#endif
 bool m8_render_texture(SDL_Renderer *renderer, SDL_Texture *texture,
                        const SDL_FRect *source, const SDL_FRect *destination) {
     if (renderer == embedded_renderer && !SDL_GetRenderTarget(renderer)) {

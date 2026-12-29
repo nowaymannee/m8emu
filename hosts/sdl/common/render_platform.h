@@ -23,6 +23,11 @@ void m8_render_embed(SDL_Renderer *);
 void m8_render_chrome(float key_ratio, float footer_ratio);
 SDL_Texture *m8_render_screen_texture(SDL_Renderer *);
 SDL_Color m8_render_background_color(void);
+bool m8_render_theme_bars_enabled(void);
+#ifdef __ANDROID__
+void m8_android_set_theme_bars(bool enabled);
+void m8_android_consume_control(int *keypad_visible, int *keypad_theme, bool *redraw, bool *quit);
+#endif
 bool m8_render_texture(SDL_Renderer *, SDL_Texture *, const SDL_FRect *, const SDL_FRect *);
 bool m8_render_finish(SDL_Renderer *);
 void m8_render_destroy_texture(SDL_Texture *);
