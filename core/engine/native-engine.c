@@ -672,7 +672,7 @@ event_dispatch:;
 #ifdef M8RT_INTERPRETER
         if(rt->native.interpret_only && rt->native.jit && !rt->native.arch.itstate &&
            !m8_jit_is_hook_pc(rt->native.jit,pc)) {
-            uint32_t jit_budget=rt->profile.has_hooks?4096u:
+            uint32_t jit_budget=rt->profile.has_hooks?8192u:
                 (uint32_t)(2048u-(rt->generic_tick_steps<2048u?rt->generic_tick_steps:0u));
             uint64_t jit_exec=0;
             int jrc=m8_jit_run(rt->native.jit,&rt->native.cpu,&rt->native.arch,

@@ -1,6 +1,9 @@
 #include "session.h"
 #include "bridge.h"
 #include "checkpoint.h"
+#ifdef __ANDROID__
+#include "thread_policy.h"
+#endif
 #include <stdlib.h>
 #include <SDL3/SDL.h>
 #include <stdio.h>
@@ -75,11 +78,19 @@ int m8_session_fill(m8_session *s,m8_session_fill_mode prefill) {
         if (result > 0) return fail(s, "Guest stopped before close");
         if (m8_session_pump(s) < 0) return -1;
         uint64_t end = SDL_GetTicksNS();
-        if (!prefill) {
-            s->service_seconds += (end - begin) / 1e9;
-            ++s->service_calls;
-        }
         uint64_t after = m8rt_get(s->rt, pcm_field) / 4;
+        if (!prefill) {
+            uint64_t work_ns = end - begin;
+            s->service_seconds += work_ns / 1e9;
+            ++s->service_calls;
+#ifdef __ANDROID__
+            if (after > before) {
+                uint64_t audio_ns = ((after - before) * UINT64_C(1000000000)) / 44100u;
+                if (audio_ns)
+                    m8_thread_policy_report_work((int64_t)work_ns, (int64_t)audio_ns);
+            }
+#endif
+        }
         if (after > s->last_frames) { s->last_frames = after; s->progress = end; }
         if (end - s->progress > UINT64_C(5000000000))
             return fail(s, "Guest produced no audio for five seconds");

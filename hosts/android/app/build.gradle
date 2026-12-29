@@ -25,7 +25,8 @@ android {
                 arguments '-DANDROID_PLATFORM=android-29',
                           '-DANDROID_STL=c++_static',
                           '-DCMAKE_BUILD_TYPE=Release',
-                          '-DCMAKE_C_FLAGS_RELEASE=-O3 -DNDEBUG'
+                          '-DCMAKE_C_FLAGS_RELEASE=-O3 -DNDEBUG -flto=thin',
+                          '-DCMAKE_SHARED_LINKER_FLAGS_RELEASE=-flto=thin'
             }
         }
     }

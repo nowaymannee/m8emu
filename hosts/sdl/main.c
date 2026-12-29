@@ -534,16 +534,21 @@ static void status(m8_session *s, const m8_worker_state *p, double cpu_base, dou
         p->session_paused,p->session_committed_ns,p->session_capture_ns/1e6,p->session_total_ns/1e6,p->session_captures,p->session_idle_captures,p->session_dirty,p->session_error);
     fflush(stdout);
 }
-static int drain_display(m8_worker *worker, int rendered) {
+static int drain_display(m8_worker *worker, int rendered, bool *dirty) {
     unsigned char bytes[4096];
+    if (dirty) *dirty = false;
     for (unsigned i = 0; i < 64; ++i) {
         int reset;
         size_t n = m8_worker_display(worker, bytes, sizeof bytes, &reset);
         if (reset) {
             m8_bridge_reset_decoder();
             if (rendered) renderer_clear_screen();
+            if (dirty) *dirty = true;
         }
-        if (n && m8_bridge_feed(bytes, n) < 0) return -1;
+        if (n) {
+            if (dirty) *dirty = true;
+            if (m8_bridge_feed(bytes, n) < 0) return -1;
+        }
         if (!n) break;
     }
     return 0;
@@ -745,6 +750,8 @@ int main(int argc, char **argv) {
 #ifdef __ANDROID__
     int android_bg_paused = 0;
     uint64_t last_android_log = 0;
+    uint64_t last_present = 0;
+    bool android_render_dirty = true;
 #endif
     int smoke_down = 0, smoke_up = 0, smoke_checked = 0;
     unsigned initial_x = 0, initial_y = 0;
@@ -955,7 +962,7 @@ int main(int argc, char **argv) {
         s.observe = observe; s.observe_context = l; s.onset_threshold = l->threshold;
     }
     int configure_guest_thread = o.guest_cpu != NULL;
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__ANDROID__)
     configure_guest_thread = 1;
 #endif
     m8_worker_options wo = {
@@ -1008,7 +1015,7 @@ int main(int argc, char **argv) {
     while (!stop_requested) {
         m8_worker_snapshot(worker, &state);
         if (state.done || (state.ready && state.boot_done)) break;
-        if (drain_display(worker, rendered)) goto close;
+        if (drain_display(worker, rendered, NULL)) goto close;
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
             if (m8_desktop_session_event(&desktop,&settings,&ctx,&event)) continue;
@@ -1134,7 +1141,17 @@ int main(int argc, char **argv) {
                         android_bg_paused = 0;
                 }
                 keypad.dirty = true;
+                android_render_dirty = true;
                 continue;
+            }
+            if (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP ||
+                event.type == SDL_EVENT_TEXT_INPUT ||
+                event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP ||
+                event.type == SDL_EVENT_FINGER_DOWN || event.type == SDL_EVENT_FINGER_UP ||
+                event.type == SDL_EVENT_FINGER_MOTION ||
+                event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || event.type == SDL_EVENT_GAMEPAD_BUTTON_UP ||
+                (event.type >= SDL_EVENT_WINDOW_FIRST && event.type <= SDL_EVENT_WINDOW_LAST)) {
+                android_render_dirty = true;
             }
             if (event.type == SDL_EVENT_WINDOW_HIDDEN || event.type == SDL_EVENT_WINDOW_MINIMIZED)
                 m8_worker_checkpoint(worker);
@@ -1160,9 +1177,13 @@ int main(int argc, char **argv) {
             m8_desktop_release(&keypad,&ctx);
         }
         if (m8_process_data(&ctx.conf) == DEVICE_FATAL_ERROR) { snprintf(error, sizeof error, "Host input queue full"); goto close; }
-        if (drain_display(worker, rendered)) { snprintf(error, sizeof error, "Display decode failed"); goto close; }
+        bool display_dirty = false;
+        if (drain_display(worker, rendered, &display_dirty)) { snprintf(error, sizeof error, "Display decode failed"); goto close; }
 #ifdef __ANDROID__
-        if (rendered && !android_bg_paused && now-last_render >= UINT64_C(1000000000)/o.fps) {
+        if (display_dirty || keypad.dirty) android_render_dirty = true;
+        bool due = (now-last_render >= UINT64_C(1000000000)/o.fps);
+        bool need_present = android_render_dirty || keypad.dirty || (now-last_present >= UINT64_C(500000000));
+        if (rendered && !android_bg_paused && due && need_present) {
 #else
         if (rendered && now-last_render >= UINT64_C(1000000000)/o.fps) {
 #endif
@@ -1179,6 +1200,10 @@ int main(int argc, char **argv) {
                 snprintf(error,sizeof error,"Desktop render: surface=%s error=%s",failed_surface,SDL_GetError());goto close;
             }
             renders = m8_render_present_count() - renders_base;
+#ifdef __ANDROID__
+            last_present = now;
+            android_render_dirty = false;
+#endif
         }
         if (record_input(record, &recorded_input, &state, &keypad)) {
             snprintf(error, sizeof error, "Input recording write failed: error=%d", errno); goto close;
