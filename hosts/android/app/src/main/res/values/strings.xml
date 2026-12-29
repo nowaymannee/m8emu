@@ -7,4 +7,15 @@
     <string name="firmware_dialog_quit">Quit</string>
     <string name="firmware_error_title">Firmware Error</string>
     <string name="firmware_error_message">Could not load the selected firmware file: %1$s</string>
+    <string name="storage_perm_title">SD Card Folder Access</string>
+    <string name="storage_perm_message">Grant All Files Access so you can store card.img in a visible folder like /sdcard/m8emu/ and edit it from any file manager without a PC or root. You can also stay on app storage.</string>
+    <string name="storage_perm_grant">Grant Access</string>
+    <string name="storage_perm_skip">Use App Storage</string>
+    <string name="storage_folder_title">Choose SD Card Folder</string>
+    <string name="storage_folder_message">Pick where m8emu stores card.img (and optional firmware.hex). Existing card data will migrate automatically.</string>
+    <string name="storage_folder_default">Use /sdcard/m8emu</string>
+    <string name="storage_folder_pick">Pick Custom Folder</string>
+    <string name="storage_folder_error_title">Folder Not Usable</string>
+    <string name="storage_folder_error_message">That folder is not directly writable local storage. Pick a folder on internal storage or an SD card.</string>
+    <string name="storage_folder_retry">Choose Again</string>
 </resources>

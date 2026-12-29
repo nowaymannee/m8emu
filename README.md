@@ -34,6 +34,7 @@ Verified without per-version symbol patches across five major Teensy 4.1 Headles
 - `48 kHz` low-latency AAudio FastMixer output (`burst 256`).
 - Android USB MIDI hot-plug support (`AMidi`).
 - Pure-black fullscreen display with dirty-only rendering and background checkpoint pause/resume.
+- Theme-matched letterbox bars and Android status/navigation bar tinting via `0x8001` (with automatic light/dark system bar icons).
 
 ### Native ARM64 Thumb-2 JIT & Scheduler Tuning
 - Firmware-agnostic basic-block Thumb-2 → ARM64 JIT with direct block chaining and a block-local VFP register cache.
@@ -63,15 +64,16 @@ Input assumes a physical QWERTY keyboard (there is no on-screen touch keypad ove
 ## SD Card (`card.img`)
 
 - First boot seeds a **`128 MiB` FAT16** `card.img` (large enough for the M8 Community Starter Pack, bundles, themes, and sample libraries).
-- On Android, `card.img` is stored in `/sdcard/Android/data/com.m8emu.app/files/card.img` — accessible **without root** via:
-  - Android's **Files** app under the **m8emu** storage provider (`M8DocumentsProvider`).
-  - USB MTP or `adb push`/`adb pull` directly to `/sdcard/Android/data/com.m8emu.app/files/`.
+- On first launch, Android can grant **All files access** (`MANAGE_EXTERNAL_STORAGE`) so `card.img` lives in a visible folder directly accessible from any on-device file manager with **no PC and no root**:
+  - Default: `/sdcard/m8emu/card.img`
+  - Or pick any custom local/removable folder during setup via the system folder picker.
+- If **All files access** is declined, `card.img` falls back to `/sdcard/Android/data/com.m8emu.app/files/card.img` and remains exposed via **Files** under the **m8emu** provider (`M8DocumentsProvider`).
 - Replacing `card.img` externally automatically clears stale session snapshots (`card.img.session*`) on next launch so the new card loads cleanly.
-- Upgrading from `v0.4.0-android.1` automatically migrates existing private `card.img` and `card.img.settings.nor` data into external app storage on first launch.
+- Upgrading from `v0.4.0-android.1` or `v0.4.0-android.2` automatically migrates existing `card.img` and `card.img.settings.nor` data into the chosen folder on first launch.
 
 ## Install
 
-Grab the signed firmware-free `arm64-v8a` APK from [Releases](https://github.com/nowaymannee/m8emu/releases/tag/v0.4.0-android.2).
+Grab the signed firmware-free `arm64-v8a` APK from [Releases](https://github.com/nowaymannee/m8emu/releases/tag/v0.4.0-android.3).
 
 If upgrading from a debug-signed build, back up `card.img` and uninstall the debug APK first (different signing key).
 

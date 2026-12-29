@@ -4,6 +4,7 @@ bool m8_render_fullscreen(SDL_Window *window);
 static bool force_fullscreen;
 static SDL_Renderer *embedded_renderer;
 static SDL_Texture *screen_texture;
+static SDL_Color background_color = {0, 0, 0, 255};
 static float chrome_keys, chrome_footer;
 static uint64_t presents;
 static int requested_vsync = -1;
@@ -93,9 +94,16 @@ void m8_render_embed(SDL_Renderer *renderer) {
 SDL_Texture *m8_render_screen_texture(SDL_Renderer *renderer) {
     return renderer == embedded_renderer ? screen_texture : NULL;
 }
+SDL_Color m8_render_background_color(void) {
+    return background_color;
+}
 bool m8_render_texture(SDL_Renderer *renderer, SDL_Texture *texture,
                        const SDL_FRect *source, const SDL_FRect *destination) {
     if (renderer == embedded_renderer && !SDL_GetRenderTarget(renderer)) {
+        Uint8 r = 0, g = 0, b = 0, a = 0;
+        if (SDL_GetRenderDrawColor(renderer, &r, &g, &b, &a) && a == 255) {
+            background_color = (SDL_Color){r, g, b, 255};
+        }
         screen_texture = texture;
         return true;
     }

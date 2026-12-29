@@ -22,6 +22,7 @@ void m8_render_embed(SDL_Renderer *);
 /* Both values are heights per unit window width. */
 void m8_render_chrome(float key_ratio, float footer_ratio);
 SDL_Texture *m8_render_screen_texture(SDL_Renderer *);
+SDL_Color m8_render_background_color(void);
 bool m8_render_texture(SDL_Renderer *, SDL_Texture *, const SDL_FRect *, const SDL_FRect *);
 bool m8_render_finish(SDL_Renderer *);
 void m8_render_destroy_texture(SDL_Texture *);

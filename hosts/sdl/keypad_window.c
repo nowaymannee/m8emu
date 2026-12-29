@@ -380,7 +380,8 @@ bool m8_keypad_window_draw(m8_keypad_window *pad,uint8_t external_held) {
         scale=ui->display_scale;
     } else {
         SDL_SetRenderClipRect(renderer,NULL);
-        SDL_SetRenderDrawColor(renderer,0,0,0,255);
+        SDL_Color bg=m8_render_background_color();
+        SDL_SetRenderDrawColor(renderer,bg.r,bg.g,bg.b,255);
         SDL_RenderClear(renderer);
     }
     pad->screen_aspect=screen_aspect(pad);
@@ -418,7 +419,8 @@ bool m8_keypad_window_draw(m8_keypad_window *pad,uint8_t external_held) {
         float aspect=screen_aspect(pad);
         screen.w=SDL_min((float)w,h*aspect);screen.h=screen.w/aspect;
         screen.x=(w-screen.w)/2;screen.y=(h-screen.h)/2;
-        SDL_SetRenderDrawColor(renderer,0,0,0,255);SDL_RenderClear(renderer);
+        SDL_Color bg=m8_render_background_color();
+        SDL_SetRenderDrawColor(renderer,bg.r,bg.g,bg.b,255);SDL_RenderClear(renderer);
     }
 #endif
     SDL_SetRenderScale(renderer,1,1);

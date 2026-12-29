@@ -1,9 +1,11 @@
 package com.m8emu.app;
 
+import android.Manifest;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.media.midi.MidiDevice;
 import android.media.midi.MidiDeviceInfo;
@@ -11,9 +13,14 @@ import android.media.midi.MidiManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.DocumentsContract;
+import android.provider.Settings;
 import android.util.Log;
+import android.view.Window;
+import android.view.WindowInsetsController;
 import android.view.WindowManager;
 
 import org.libsdl.app.SDLActivity;
@@ -30,7 +37,14 @@ import java.util.concurrent.CountDownLatch;
 
 public class M8Activity extends SDLActivity {
     private static final String TAG = "M8Activity";
+    private static final int CMD_SET_BG_COLOR = 0x8001;
     private static final int REQ_PICK_FIRMWARE = 0x4D38;
+    private static final int REQ_MANAGE_STORAGE = 0x4D39;
+    private static final int REQ_PICK_FOLDER = 0x4D3A;
+    private static final int REQ_LEGACY_STORAGE = 0x4D3B;
+    private static final String PREFS_NAME = "m8emu_prefs";
+    private static final String PREF_STORAGE_DIR = "storage_dir";
+    private static final String PREF_STORAGE_SETUP_DONE = "storage_setup_done";
     private static final String EXTRA_FIRMWARE_PATH = "firmware_path";
     private static final String FIRMWARE_HEX = "firmware.hex";
     private static final String FIRMWARE_BIN = "firmware.bin";
@@ -90,6 +104,56 @@ public class M8Activity extends SDLActivity {
 
         initMidi();
 
+        setupStorageThenFirmware();
+    }
+
+    @Override
+    protected boolean onUnhandledMessage(int command, Object param) {
+        if (command == CMD_SET_BG_COLOR && param instanceof Integer) {
+            int rgb = ((Integer) param) & 0x00FFFFFF;
+            int argb = 0xFF000000 | rgb;
+            int r = (rgb >> 16) & 0xFF;
+            int g = (rgb >> 8) & 0xFF;
+            int b = rgb & 0xFF;
+            boolean lightBg = ((r * 299 + g * 587 + b * 114) / 1000) > 160;
+            Window window = getWindow();
+            if (window != null) {
+                window.getDecorView().setBackgroundColor(argb);
+                applySystemBarColor(window, argb, lightBg);
+            }
+            return true;
+        }
+        return super.onUnhandledMessage(command, param);
+    }
+
+    @SuppressWarnings("deprecation")
+    private static void applySystemBarColor(Window window, int argb, boolean lightBg) {
+        window.setStatusBarColor(argb);
+        window.setNavigationBarColor(argb);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            WindowInsetsController controller = window.getInsetsController();
+            if (controller != null) {
+                int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                    | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                controller.setSystemBarsAppearance(lightBg ? mask : 0, mask);
+            }
+        }
+    }
+
+    private void setupStorageThenFirmware() {
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        if (prefs.getBoolean(PREF_STORAGE_SETUP_DONE, false)) {
+            proceedToFirmwareSetup();
+            return;
+        }
+        if (hasAllFilesAccess(this)) {
+            showFolderChoiceDialog();
+        } else {
+            showStoragePermissionDialog();
+        }
+    }
+
+    private void proceedToFirmwareSetup() {
         String existingFirmware = findExistingFirmware();
         if (existingFirmware != null) {
             activateFirmware(existingFirmware);
@@ -112,6 +176,10 @@ public class M8Activity extends SDLActivity {
         }
 
         File dataDir = getStorageDir(this);
+        File extFilesDir = getExternalFilesDir(null);
+        if (extFilesDir != null && !extFilesDir.equals(dataDir)) {
+            migrateLegacyCardIfNeeded(extFilesDir, dataDir);
+        }
         migrateLegacyCardIfNeeded(getFilesDir(), dataDir);
         invalidateStaleSessionIfCardReplaced(dataDir);
         if (!mBrokenLibraries) {
@@ -142,38 +210,87 @@ public class M8Activity extends SDLActivity {
             }
         }
 
-        File filesDir = getFilesDir();
-        File hexFile = new File(filesDir, FIRMWARE_HEX);
-        if (hexFile.isFile() && hexFile.length() > 0) {
-            return hexFile.getAbsolutePath();
-        }
-
-        File binFile = new File(filesDir, FIRMWARE_BIN);
-        if (binFile.isFile() && binFile.length() > 0) {
-            return binFile.getAbsolutePath();
-        }
-
-        File extDir = getStorageDir(this);
-        if (!extDir.equals(filesDir)) {
-            File extHex = new File(extDir, FIRMWARE_HEX);
-            if (extHex.isFile() && extHex.length() > 0) {
-                return extHex.getAbsolutePath();
+        File[] searchDirs = {
+            getFilesDir(),
+            getStorageDir(this),
+            getExternalFilesDir(null)
+        };
+        for (File dir : searchDirs) {
+            if (dir == null) {
+                continue;
             }
-            File extBin = new File(extDir, FIRMWARE_BIN);
-            if (extBin.isFile() && extBin.length() > 0) {
-                return extBin.getAbsolutePath();
+            File hexFile = new File(dir, FIRMWARE_HEX);
+            if (hexFile.isFile() && hexFile.length() > 0) {
+                return hexFile.getAbsolutePath();
+            }
+            File binFile = new File(dir, FIRMWARE_BIN);
+            if (binFile.isFile() && binFile.length() > 0) {
+                return binFile.getAbsolutePath();
             }
         }
 
         return null;
     }
 
+    static boolean hasAllFilesAccess(Context context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            return Environment.isExternalStorageManager();
+        }
+        return context.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            == PackageManager.PERMISSION_GRANTED;
+    }
+
     static File getStorageDir(Context context) {
+        if (hasAllFilesAccess(context)) {
+            SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            String saved = prefs.getString(PREF_STORAGE_DIR, null);
+            if (saved != null && !saved.isEmpty()) {
+                File custom = new File(saved);
+                if (custom.isDirectory() || custom.mkdirs()) {
+                    return custom;
+                }
+            }
+            File def = new File(Environment.getExternalStorageDirectory(), "m8emu");
+            if (def.isDirectory() || def.mkdirs()) {
+                return def;
+            }
+        }
         File ext = context.getExternalFilesDir(null);
         if (ext != null && (ext.isDirectory() || ext.mkdirs())) {
             return ext;
         }
         return context.getFilesDir();
+    }
+
+    private static File resolveTreeUriToDir(Uri treeUri) {
+        if (treeUri == null) {
+            return null;
+        }
+        String docId;
+        try {
+            docId = DocumentsContract.getTreeDocumentId(treeUri);
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+        if (docId == null || docId.isEmpty()) {
+            return null;
+        }
+        String[] parts = docId.split(":", 2);
+        String type = parts[0];
+        String rel = parts.length > 1 ? parts[1] : "";
+        File candidate;
+        if ("primary".equalsIgnoreCase(type)) {
+            candidate = rel.isEmpty()
+                ? Environment.getExternalStorageDirectory()
+                : new File(Environment.getExternalStorageDirectory(), rel);
+        } else {
+            File volumeRoot = new File("/storage/" + type);
+            candidate = rel.isEmpty() ? volumeRoot : new File(volumeRoot, rel);
+        }
+        if ((candidate.isDirectory() || candidate.mkdirs()) && candidate.canWrite()) {
+            return candidate;
+        }
+        return null;
     }
 
     static void clearSessionFiles(File dataDir) {
@@ -351,8 +468,136 @@ public class M8Activity extends SDLActivity {
         }
     }
 
+    private void showStoragePermissionDialog() {
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
+        new AlertDialog.Builder(this)
+            .setTitle(R.string.storage_perm_title)
+            .setMessage(R.string.storage_perm_message)
+            .setCancelable(false)
+            .setPositiveButton(R.string.storage_perm_grant, (dialog, which) -> requestAllFilesAccess())
+            .setNegativeButton(R.string.storage_perm_skip, (dialog, which) -> {
+                getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(PREF_STORAGE_SETUP_DONE, true)
+                    .apply();
+                proceedToFirmwareSetup();
+            })
+            .show();
+    }
+
+    private void requestAllFilesAccess() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Intent intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
+            intent.setData(Uri.parse("package:" + getPackageName()));
+            try {
+                startActivityForResult(intent, REQ_MANAGE_STORAGE);
+            } catch (ActivityNotFoundException e) {
+                try {
+                    startActivityForResult(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION), REQ_MANAGE_STORAGE);
+                } catch (ActivityNotFoundException e2) {
+                    Log.w(TAG, "No all-files-access settings screen available", e2);
+                    getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                        .edit()
+                        .putBoolean(PREF_STORAGE_SETUP_DONE, true)
+                        .apply();
+                    proceedToFirmwareSetup();
+                }
+            }
+        } else {
+            requestPermissions(new String[] {
+                Manifest.permission.WRITE_EXTERNAL_STORAGE,
+                Manifest.permission.READ_EXTERNAL_STORAGE
+            }, REQ_LEGACY_STORAGE);
+        }
+    }
+
+    private void showFolderChoiceDialog() {
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
+        new AlertDialog.Builder(this)
+            .setTitle(R.string.storage_folder_title)
+            .setMessage(R.string.storage_folder_message)
+            .setCancelable(false)
+            .setPositiveButton(R.string.storage_folder_default, (dialog, which) -> {
+                File def = new File(Environment.getExternalStorageDirectory(), "m8emu");
+                getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(PREF_STORAGE_DIR, def.getAbsolutePath())
+                    .putBoolean(PREF_STORAGE_SETUP_DONE, true)
+                    .apply();
+                proceedToFirmwareSetup();
+            })
+            .setNeutralButton(R.string.storage_folder_pick, (dialog, which) -> launchFolderPicker())
+            .show();
+    }
+
+    private void showFolderErrorDialog() {
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
+        new AlertDialog.Builder(this)
+            .setTitle(R.string.storage_folder_error_title)
+            .setMessage(R.string.storage_folder_error_message)
+            .setCancelable(false)
+            .setPositiveButton(R.string.storage_folder_retry, (dialog, which) -> showFolderChoiceDialog())
+            .show();
+    }
+
+    private void launchFolderPicker() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        try {
+            startActivityForResult(intent, REQ_PICK_FOLDER);
+        } catch (ActivityNotFoundException e) {
+            Log.e(TAG, "No folder picker available", e);
+            showFolderErrorDialog();
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        if (requestCode == REQ_LEGACY_STORAGE) {
+            if (hasAllFilesAccess(this)) {
+                showFolderChoiceDialog();
+            } else {
+                showStoragePermissionDialog();
+            }
+            return;
+        }
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+    }
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == REQ_MANAGE_STORAGE) {
+            if (hasAllFilesAccess(this)) {
+                showFolderChoiceDialog();
+            } else {
+                showStoragePermissionDialog();
+            }
+            return;
+        }
+        if (requestCode == REQ_PICK_FOLDER) {
+            if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+                showFolderChoiceDialog();
+                return;
+            }
+            File resolved = resolveTreeUriToDir(data.getData());
+            if (resolved == null) {
+                showFolderErrorDialog();
+                return;
+            }
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(PREF_STORAGE_DIR, resolved.getAbsolutePath())
+                .putBoolean(PREF_STORAGE_SETUP_DONE, true)
+                .apply();
+            Log.i(TAG, "Selected SD card storage folder: " + resolved.getAbsolutePath());
+            proceedToFirmwareSetup();
+            return;
+        }
         if (requestCode == REQ_PICK_FIRMWARE) {
             if (resultCode != RESULT_OK || data == null || data.getData() == null) {
                 showFirmwarePrompt();
