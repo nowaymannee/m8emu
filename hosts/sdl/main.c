@@ -752,6 +752,7 @@ int main(int argc, char **argv) {
     uint64_t last_android_log = 0;
     uint64_t last_present = 0;
     bool android_render_dirty = true;
+    unsigned android_shift_mask = 0;
 #endif
     int smoke_down = 0, smoke_up = 0, smoke_checked = 0;
     unsigned initial_x = 0, initial_y = 0;
@@ -801,7 +802,8 @@ int main(int argc, char **argv) {
     m8_handheld_config_defaults(&ctx.conf);
     if (!o.smoke && !o.headless) config_read(&ctx.conf);
 #ifdef __ANDROID__
-    /* Titan 2 physical keyboard Option A layout + DEL (OPT+EDIT delete combo). */
+    /* Titan 2 physical keyboard Option A layout + DEL (OPT+EDIT delete combo),
+     * with B also mapped to SHIFT via chord-safe scancode remap below. */
     ctx.conf.key_up = SDL_SCANCODE_W;
     ctx.conf.key_left = SDL_SCANCODE_A;
     ctx.conf.key_down = SDL_SCANCODE_S;
@@ -1125,6 +1127,7 @@ int main(int argc, char **argv) {
 #ifdef __ANDROID__
             if (event.type == SDL_EVENT_WILL_ENTER_BACKGROUND) {
                 m8_desktop_release(&keypad, &ctx);
+                android_shift_mask = 0;
                 if (!android_bg_paused) {
                     m8_worker_snapshot(worker, &state);
                     m8_worker_checkpoint(worker);
@@ -1153,6 +1156,26 @@ int main(int argc, char **argv) {
                 (event.type >= SDL_EVENT_WINDOW_FIRST && event.type <= SDL_EVENT_WINDOW_LAST)) {
                 android_render_dirty = true;
             }
+            if (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) {
+                unsigned shift_bit = 0;
+                if (event.key.scancode == SDL_SCANCODE_LSHIFT) shift_bit = 1u;
+                else if (event.key.scancode == SDL_SCANCODE_V) shift_bit = 2u;
+                else if (event.key.scancode == SDL_SCANCODE_B) shift_bit = 4u;
+                if (shift_bit) {
+                    if (event.type == SDL_EVENT_KEY_DOWN) {
+                        if (event.key.repeat) continue;
+                        unsigned prev = android_shift_mask;
+                        android_shift_mask |= shift_bit;
+                        if (prev) continue;
+                    } else {
+                        android_shift_mask &= ~shift_bit;
+                        if (android_shift_mask) continue;
+                    }
+                    if (event.key.scancode == SDL_SCANCODE_B) {
+                        event.key.scancode = SDL_SCANCODE_V;
+                    }
+                }
+            }
             if (event.type == SDL_EVENT_WINDOW_HIDDEN || event.type == SDL_EVENT_WINDOW_MINIMIZED)
                 m8_worker_checkpoint(worker);
 #else
@@ -1175,6 +1198,9 @@ int main(int argc, char **argv) {
         if(m8_desktop_session_update(&desktop,&settings,&ctx,worker,rendered))ctx.app_state=QUIT;
         if (lost_focus && !m8_keypad_window_focused(&keypad)) {
             m8_desktop_release(&keypad,&ctx);
+#ifdef __ANDROID__
+            android_shift_mask = 0;
+#endif
         }
         if (m8_process_data(&ctx.conf) == DEVICE_FATAL_ERROR) { snprintf(error, sizeof error, "Host input queue full"); goto close; }
         bool display_dirty = false;
