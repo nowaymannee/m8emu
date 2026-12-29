@@ -11,6 +11,7 @@
 #include "native-services.h"
 #ifdef M8RT_NATIVE_ENGINE
 #include "mmio-state.h"
+#include "jit-arm64.h"
 #endif
 #ifndef M8RT_DIRECT_MEMORY_DEFAULT
 #define M8RT_DIRECT_MEMORY_DEFAULT 1
@@ -134,6 +135,9 @@ int m8rt_mem_write(m8rt *rt,uint32_t addr,const void *in,size_t n) {
         int error=uc_mem_write(rt->uc,addr,in,n);
         if(!error) {
             m8_thumb_code_cache_invalidate(&rt->native.code_cache);
+#ifdef M8RT_INTERPRETER
+            if(rt->native.jit) m8_jit_invalidate_range(rt->native.jit,addr,n);
+#endif
             m8rt_native_invalidate_compiled_code(rt);
         }
         return error;
@@ -180,6 +184,9 @@ int m8rt_mem_write(m8rt *rt,uint32_t addr,const void *in,size_t n) {
                 uint64_t page=rt->native.cpu.r[15]&~UINT32_C(1023);
                 if((uint64_t)addr+n>page && (uint64_t)addr<page+1026u)
                     ++rt->native.code_write_overlaps;
+#ifdef M8RT_INTERPRETER
+                if(rt->native.jit) m8_jit_invalidate_range(rt->native.jit,addr,n);
+#endif
                 m8rt_native_invalidate_compiled_code(rt);
             }
             return error;
@@ -1257,6 +1264,9 @@ void m8rt_destroy(m8rt *rt) {
     m8rt_interpreter_profile_destroy(rt);
 #endif
 #ifdef M8RT_NATIVE_ENGINE
+#ifdef M8RT_INTERPRETER
+    if(rt->native.jit) { m8_jit_destroy(rt->native.jit); rt->native.jit=NULL; }
+#endif
     free(rt->native.lookup_cache);
     free(rt->native.chain_state.slots);
 #endif

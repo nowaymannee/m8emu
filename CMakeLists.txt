@@ -319,7 +319,8 @@ if(M8_NATIVE_INTERPRETER)
     target_sources(m8rt PRIVATE ${M8RT_ENGINE_DIR}/thumb-interpreter.c
         ${M8RT_ENGINE_DIR}/native-fallback.c ${M8RT_ENGINE_DIR}/thumb-services.c
         ${M8RT_ENGINE_DIR}/thumb-code-cache.c
-        ${M8RT_ENGINE_DIR}/native-interpreter-profile.c)
+        ${M8RT_ENGINE_DIR}/native-interpreter-profile.c
+        ${M8RT_ENGINE_DIR}/jit-arm64.c)
     set_source_files_properties(${M8RT_ENGINE_DIR}/thumb-interpreter.c PROPERTIES
         COMPILE_OPTIONS "-fno-fast-math;-frounding-math;-ffp-contract=off")
 endif()

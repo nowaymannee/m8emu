@@ -96,3 +96,30 @@ if(TARGET m8rt AND EXISTS "${CMAKE_BINARY_DIR}/firmware/M8_V6_5_2C_HEADLESS.bin"
     add_test(NAME midi_core_unit COMMAND test_midi_core)
     set_tests_properties(midi_core_unit PROPERTIES TIMEOUT 30)
 endif()
+
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64|ARM64")
+    add_executable(test_jit_arm64
+        test_jit_arm64.c
+        ${CMAKE_SOURCE_DIR}/core/engine/jit-arm64.c
+        ${CMAKE_SOURCE_DIR}/core/engine/thumb-interpreter.c
+    )
+    target_include_directories(test_jit_arm64 PRIVATE
+        ${CMAKE_SOURCE_DIR}/core/machine
+        ${CMAKE_SOURCE_DIR}/core/include
+        ${CMAKE_SOURCE_DIR}/core/include/m8emu
+        ${CMAKE_SOURCE_DIR}/core/engine
+        ${CMAKE_SOURCE_DIR}/core/storage
+        ${CMAKE_SOURCE_DIR}/core/platform
+        ${CMAKE_SOURCE_DIR}/aot
+    )
+    target_compile_definitions(test_jit_arm64 PRIVATE M8RT_PURE_NATIVE=1 M8RT_NATIVE_ENGINE=1)
+    set_target_properties(test_jit_arm64 PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+    if(NOT MSVC)
+        target_compile_options(test_jit_arm64 PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+        set_source_files_properties(${CMAKE_SOURCE_DIR}/core/engine/thumb-interpreter.c PROPERTIES
+            COMPILE_OPTIONS "-fno-fast-math;-frounding-math;-ffp-contract=off")
+    endif()
+    target_link_libraries(test_jit_arm64 PRIVATE m)
+    add_test(NAME jit_arm64_unit COMMAND test_jit_arm64)
+    set_tests_properties(jit_arm64_unit PROPERTIES TIMEOUT 30)
+endif()

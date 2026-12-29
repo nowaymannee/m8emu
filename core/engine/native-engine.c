@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <inttypes.h>
 #include "canonical_memory.h"
+#include "jit-arm64.h"
 #ifdef M8RT_STATIC_COVERAGE
 #include "native_static.h"
 #endif
@@ -380,10 +381,20 @@ int m8rt_set_interpreter_mode(m8rt *rt) {
     m8rt_native_reg_write(rt,UC_ARM_REG_CPSR,rt->native.cpsr|0x20u);
     rt->native.arch.cpsr=rt->native.cpsr;
     m8rt_native_device_bus(rt,true);
+#ifdef M8RT_INTERPRETER
+    if(!rt->native.jit) {
+        const char *no_jit=getenv("M8RT_NO_JIT");
+        if(!no_jit || strcmp(no_jit,"1"))
+            rt->native.jit=m8_jit_create(&rt->memory,&rt->profile);
+    }
+#endif
     return 0;
 }
 int m8rt_native_after_reset(m8rt *rt) {
     m8_thumb_code_cache_invalidate(&rt->native.code_cache);
+#ifdef M8RT_INTERPRETER
+    if(rt->native.jit) m8_jit_invalidate_all(rt->native.jit);
+#endif
 #ifdef M8RT_RUNTIME_ONLY
     return m8rt_set_interpreter_mode(rt);
 #else
@@ -658,6 +669,36 @@ event_dispatch:;
         m8rt_native_boundary(rt,pc);
         if(rt->fatal || rt->native.stopped || rt->native.cpu.r[15]!=pc) continue;
         if(rt->native.boot && boot_before(rt,pc)) return UC_ERR_EXCEPTION;
+#ifdef M8RT_INTERPRETER
+        if(rt->native.interpret_only && rt->native.jit && !rt->native.arch.itstate &&
+           !m8_jit_is_hook_pc(rt->native.jit,pc)) {
+            uint32_t jit_budget=rt->profile.has_hooks?4096u:
+                (uint32_t)(2048u-(rt->generic_tick_steps<2048u?rt->generic_tick_steps:0u));
+            uint64_t jit_exec=0;
+            int jrc=m8_jit_run(rt->native.jit,&rt->native.cpu,&rt->native.arch,
+                               jit_budget,&jit_exec);
+            if(jit_exec) {
+                rt->native.stats.region_calls++;
+                rt->native.stats.region_guest+=jit_exec;
+                rt->native.portable_guest+=jit_exec;
+                if(!rt->profile.has_hooks) {
+                    rt->generic_tick_steps+=jit_exec;
+                    if(rt->generic_tick_steps>=2048u) {
+                        rt->generic_tick_steps=0;
+                        m8rt_native_generic_tick(rt);
+                    }
+                }
+            }
+            uint32_t next_pc=rt->native.cpu.r[15];
+            if(jrc==M8_JIT_EXIT_BUDGET ||
+               rt->fatal || rt->native.stopped || rt->watchdog.reset_pending ||
+               (jit_exec>0 && (next_pc>=0xf0000000u ||
+                               m8_jit_is_hook_pc(rt->native.jit,next_pc)))) {
+                continue;
+            }
+            pc=next_pc;
+        }
+#endif
         rt->native.stats.dispatch_calls++;
         m8rt_native_dispatch_hist_record(rt,pc);
         m8_aot_fn fn=rt->native.interpret_only || rt->native.chain || rt->native.arch.itstate?NULL:cached_lookup(rt,pc);

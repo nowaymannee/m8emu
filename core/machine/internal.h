@@ -18,6 +18,7 @@
 #include "thumb-code-cache.h"
 #endif
 struct m8_native_interpreter_profile;
+struct m8_jit;
 #if defined(M8RT_LOCAL_CALLS) && defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
 /* Keep test/diagnostic symbol access, but bind calls within this DSO locally.
  * Public API declarations in m8rt.h and storage.h retain default visibility. */
@@ -48,6 +49,7 @@ struct m8rt {
         uint64_t portable_guest;
         int interpreter_error;
         m8_thumb_code_cache code_cache;
+        struct m8_jit *jit;
         uint64_t guest_code_writes,boot_copy_writes,code_write_overlaps;
         m8_native_arch arch;
         m8rt_native_step_fn step;
