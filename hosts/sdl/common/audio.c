@@ -16,6 +16,7 @@ struct m8live_audio {
     _Atomic uint64_t nonzero, peak, sum_squared, sample_count;
     _Atomic unsigned threshold;
     _Atomic int muted;
+    _Atomic int metering;
     int shortage;
     int sdl_initialized, simulation_running;
     _Atomic int simulation_stop;
@@ -136,11 +137,13 @@ m8live_audio *m8live_create(uint32_t capacity, int sdl) {
     if (!a->ring) { free(a); return NULL; }
     atomic_store(&a->minimum, capacity);
     if (sdl) {
+#ifdef __linux__
         /* Without a node latency the PipeWire stream inherits the server
          * quantum (for example 1024 frames at 48 kHz), which exceeds the
          * bounded ring and starves the device. 256/48000 is about 5.3 ms;
          * an explicit environment value still wins. */
         SDL_setenv_unsafe("PIPEWIRE_LATENCY", "256/48000", 0);
+#endif
         if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) goto error;
         a->sdl_initialized = 1;
         SDL_AudioSpec input = {SDL_AUDIO_S16LE, 2, 44100}, device;
@@ -294,19 +297,21 @@ int m8live_write(m8live_audio *a, const void *pcm, size_t frames) {
     if (first > frames) first = frames;
     memcpy(a->ring + offset * 4, pcm, first * 4);
     memcpy(a->ring, (const uint8_t *)pcm + first * 4, (frames - first) * 4);
-    const uint8_t *p = pcm;
-    uint64_t nonzero = 0, square = 0, peak = 0;
-    for (size_t i = 0; i < frames; i++, p += 4) {
-        int l = (int16_t)(p[0] | p[1] << 8), r = (int16_t)(p[2] | p[3] << 8);
-        if (l || r) nonzero++;
-        if ((uint64_t)abs(l) > peak) peak = (uint64_t)abs(l);
-        if ((uint64_t)abs(r) > peak) peak = (uint64_t)abs(r);
-        square += (uint64_t)((int64_t)l * l + (int64_t)r * r);
+    if (atomic_load_explicit(&a->metering, memory_order_relaxed)) {
+        const uint8_t *p = pcm;
+        uint64_t nonzero = 0, square = 0, peak = 0;
+        for (size_t i = 0; i < frames; i++, p += 4) {
+            int l = (int16_t)(p[0] | p[1] << 8), r = (int16_t)(p[2] | p[3] << 8);
+            if (l || r) nonzero++;
+            if ((uint64_t)abs(l) > peak) peak = (uint64_t)abs(l);
+            if ((uint64_t)abs(r) > peak) peak = (uint64_t)abs(r);
+            square += (uint64_t)((int64_t)l * l + (int64_t)r * r);
+        }
+        atomic_fetch_add_explicit(&a->nonzero, nonzero, memory_order_relaxed);
+        atomic_fetch_add_explicit(&a->sum_squared, square, memory_order_relaxed);
+        atomic_fetch_add_explicit(&a->sample_count, frames * 2, memory_order_relaxed);
+        maximum(&a->peak, peak);
     }
-    atomic_fetch_add(&a->nonzero, nonzero);
-    atomic_fetch_add(&a->sum_squared, square);
-    atomic_fetch_add(&a->sample_count, frames * 2);
-    maximum(&a->peak, peak);
     atomic_store_explicit(&a->written, wr + frames, memory_order_release);
     maximum(&a->maximum, wr + frames - rd);
     return 0;
@@ -321,6 +326,10 @@ void m8live_mark_onset(m8live_audio *a, unsigned threshold) {
 
 void m8live_mute(m8live_audio *a, int muted) {
     if (a) atomic_store_explicit(&a->muted, muted != 0, memory_order_relaxed);
+}
+
+void m8live_set_metering(m8live_audio *a, int enabled) {
+    if (a) atomic_store_explicit(&a->metering, enabled != 0, memory_order_relaxed);
 }
 
 void m8live_update_format(m8live_audio *a) {

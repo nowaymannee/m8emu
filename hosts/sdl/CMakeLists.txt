@@ -171,6 +171,8 @@ add_executable(m8emu main.c demo_card.c metrics.c profiling.c keypad_window.c se
   ${M8_TEXT_SOURCES} ${COMMON}/preferences.c ${M8_KEYPAD_SOURCES}
   ${PLATFORM}/pc-profile.c ${PLATFORM}/host-pmu.c
   ${COMMON}/audio.c ${COMMON}/audio_clock_sdl.c ${COMMON}/bridge.c
+  $<$<PLATFORM_ID:Darwin>:${COMMON}/midi_coremidi.c>
+  $<$<NOT:$<PLATFORM_ID:Darwin>>:${COMMON}/midi_stub.c>
   ${COMMON}/aot.c ${M8_NATIVE_HOST_SOURCES} ${COMMON}/session_script.c
   ${COMMON}/checkpoint.c ${COMMON}/checkpoint-display.c ${M8_ROOT}/hosts/common/display.c
   ${COMMON}/queue.c ${COMMON}/worker.c ${PLATFORM}/thread_policy.c ${COMMON}/handheld.c
@@ -521,7 +523,7 @@ if(APPLE)
   add_library(m8_native_window STATIC ${COMMON}/native_window.m)
   target_include_directories(m8_native_window PRIVATE ${COMMON})
   target_link_libraries(m8_native_window PUBLIC SDL3::SDL3 "-framework AppKit" "-framework QuartzCore")
-  target_link_libraries(m8emu PRIVATE m8_native_window)
+  target_link_libraries(m8emu PRIVATE m8_native_window "-framework CoreMIDI" "-framework CoreFoundation")
   if(TARGET test_desktop_windows)
     target_link_libraries(test_desktop_windows PRIVATE m8_native_window)
   endif()

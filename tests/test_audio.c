@@ -67,6 +67,21 @@ int main(void) {
     assert(m8live_discard_pending(a) == 0);
     assert(m8live_get(a, 0) == 0);
 
+    /* Metering is off by default on the hot path. */
+    assert(m8live_get(a, 15) == 0); /* nonzero */
+    assert(m8live_get(a, 16) == 0); /* peak */
+    assert(m8live_get(a, 17) == 0); /* sum_squared */
+    assert(m8live_get(a, 18) == 0); /* sample_count */
+
+    /* Turning metering on records sample statistics accurately. */
+    m8live_set_metering(a, 1);
+    int16_t tone[4 * 2] = {0, 0, 100, -100, 0, 0, -250, 200};
+    assert(m8live_write(a, tone, 4) == 0);
+    assert(m8live_get(a, 15) == 2); /* 2 nonzero frames */
+    assert(m8live_get(a, 16) == 250); /* peak */
+    assert(m8live_get(a, 17) == (uint64_t)(100*100 + 100*100 + 250*250 + 200*200));
+    assert(m8live_get(a, 18) == 8); /* 4 stereo frames = 8 samples */
+
     m8live_destroy(a);
     puts("test_audio: ok");
     return 0;

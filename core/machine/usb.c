@@ -59,6 +59,7 @@ struct m8rt_usb {
     uint32_t audio_last_packet, audio_fraction;
     bool audio_enabled, audio_interface_setting;
     bool midi_enabled;
+    uint64_t midi_dropped;
     uint8_t midi_in[MIDI_CAP][4];
     midi_event midi_out[MIDI_CAP];
     unsigned midi_in_head, midi_in_count, midi_out_head, midi_out_count, midi_read_offset;
@@ -76,23 +77,20 @@ static bool emit_midi(m8rt *rt, const uint8_t *payload, unsigned count)
     if (!u->midi_enabled)
         return true;
     if (count % 4) {
-        m8rt_fail(rt, "USB MIDI IN length is not a multiple of 4: count=%u", count);
-        return false;
+        ++u->midi_dropped;
+        count &= ~3u;
     }
-    unsigned events = 0;
     for (unsigned i = 0; i < count; i += 4) {
-        if (payload[i] >> 4 || !midi_length(payload[i])) {
-            m8rt_fail(rt, "USB MIDI IN unsupported header: offset=%u header=%#x", i, payload[i]);
-            return false;
+        if ((payload[i] >> 4) != 0 || !midi_length(payload[i])) {
+            ++u->midi_dropped;
+            continue;
         }
-        ++events;
-    }
-    if (events > MIDI_CAP - u->midi_out_count) {
-        m8rt_fail(rt, "USB MIDI IN queue full: required=%u queued=%u capacity=%u",
-                   events, u->midi_out_count, MIDI_CAP);
-        return false;
-    }
-    for (unsigned i = 0; i < count; i += 4) {
+        if (u->midi_out_count >= MIDI_CAP) {
+            u->midi_out_head = (u->midi_out_head + 1) % MIDI_CAP;
+            --u->midi_out_count;
+            u->midi_read_offset = 0;
+            ++u->midi_dropped;
+        }
         midi_event *event = &u->midi_out[(u->midi_out_head + u->midi_out_count++) % MIDI_CAP];
         event->count = (uint8_t)midi_length(payload[i]);
         memcpy(event->bytes, payload + i + 1, event->count);
@@ -772,6 +770,7 @@ int m8rt_set_midi(m8rt *rt, int enabled)
     if (!enabled) {
         u->midi_in_head = u->midi_in_count = 0;
         u->midi_out_head = u->midi_out_count = u->midi_read_offset = 0;
+        u->midi_dropped = 0;
     }
     return 0;
 }

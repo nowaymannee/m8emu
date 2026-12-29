@@ -28,6 +28,21 @@ int m8_session_pump(void *context) {
     uint32_t irqs[256];while(m8rt_read_irqs(s->rt,irqs,256)){}
     /* Keep the exact USB source active and bounded, but use the local tap. */
     while (m8rt_read_pcm(s->rt, bytes, sizeof bytes)) {}
+    if (s->audio_input) {
+        size_t got = m8live_input_read(s->audio_input, bytes, sizeof bytes / 4);
+        if (got) (void)m8rt_queue_audio_input(s->rt, bytes, got * 4);
+    }
+    if (s->midi) {
+        uint8_t msg[256];
+        size_t len;
+        while ((len = m8_host_midi_read(s->midi, msg, sizeof msg)) > 0) {
+            int rc = m8rt_midi_send(s->rt, msg, len);
+            if (rc == -3) break; /* Guest MIDI IN queue full; retry next pump. */
+        }
+        while ((len = m8rt_midi_read_timed(s->rt, msg, sizeof msg, NULL)) > 0) {
+            (void)m8_host_midi_send(s->midi, msg, len);
+        }
+    }
     size_t display_bytes = 0;
     while ((!s->delivering || display_bytes < sizeof bytes) &&
            (n = m8rt_read_cdc(s->rt, bytes, sizeof bytes))) {
@@ -74,6 +89,31 @@ int m8_session_start(m8_session *s, uint32_t capacity, uint32_t slice_us, int si
     s->slice_us = slice_us;
     s->audio = m8live_create(s->capacity, !simulated);
     if (!s->audio || *m8live_error(s->audio)) return fail(s, m8live_error(s->audio));
+    m8live_set_metering(s->audio, s->metering);
+    if (s->enable_audio_input && !simulated) {
+        m8live_audio *in = m8live_input_create(s->capacity);
+        if (!in || *m8live_error(in)) {
+            fprintf(stderr, "warning: audio input disabled: %s\n", m8live_error(in));
+            m8live_destroy(in);
+        } else if (m8rt_set_audio_input(s->rt, 1) || m8live_start(in) < 0) {
+            fprintf(stderr, "warning: audio input start failed: %s\n", m8live_error(in));
+            m8live_destroy(in);
+        } else {
+            s->audio_input = in;
+        }
+    }
+    if (s->enable_midi) {
+        char midi_error[256] = {0};
+        m8_host_midi *midi = m8_host_midi_open("m8emu", midi_error, sizeof midi_error);
+        if (!midi) {
+            fprintf(stderr, "warning: host MIDI disabled: %s\n", midi_error);
+        } else if (m8rt_set_midi(s->rt, 1)) {
+            fprintf(stderr, "warning: guest MIDI enable failed\n");
+            m8_host_midi_close(midi);
+        } else {
+            s->midi = midi;
+        }
+    }
     uint64_t retained_frames=s->initial_pcm_size/4;
     if(s->initial_pcm_size && m8live_write(s->audio,s->initial_pcm,s->initial_pcm_size/4)<0)
         return fail(s,"Retained session audio exceeds output capacity");
@@ -109,6 +149,8 @@ m8_session_result m8_session_resume(m8_session *s,char *error,size_t capacity) {
     if(s->explorer_audio_running&&m8live_start(s->audio)<0) {
         snprintf(error,capacity,"Cannot resume audio: %s",m8live_error(s->audio));return M8_SESSION_STORAGE;
     }
+    if (s->audio_input && m8live_start(s->audio_input) < 0)
+        fprintf(stderr, "warning: audio input resume failed: %s\n", m8live_error(s->audio_input));
     uint64_t now=SDL_GetTicksNS();
     if(s->pause_started&&s->consumer_started)s->pause_total+=now-s->pause_started;
     s->pause_started=0;s->progress=now;s->explorer_paused=0;return M8_SESSION_OK;
@@ -118,6 +160,7 @@ m8_session_result m8_session_pause(m8_session *s,m8rt_session_blob *media,m8rt_s
     if(s->explorer_paused)return M8_SESSION_INVALID;
     s->explorer_audio_running=m8live_running(s->audio);
     uint64_t begin=SDL_GetTicksNS();m8live_pause(s->audio);
+    if (s->audio_input) m8live_pause(s->audio_input);
     s->pause_started=s->explorer_audio_running?begin:0;s->explorer_paused=1;
     m8_session_result result=(m8_session_result)m8rt_media_capture(s->rt,media,cause);
     if(!result)result=(m8_session_result)m8_checkpoint_save(s,2);

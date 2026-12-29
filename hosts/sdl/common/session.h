@@ -3,6 +3,7 @@
 #include "audio.h"
 #include "demo.h"
 #include "m8rt.h"
+#include "midi.h"
 struct m8_checkpoint;
 struct m8_card;
 typedef m8rt *(*m8_session_factory)(void *,char *,size_t);
@@ -23,6 +24,9 @@ typedef struct m8_session {
     m8rt *rt;
     m8_demo *demo;
     m8live_audio *audio;
+    m8live_audio *audio_input;
+    m8_host_midi *midi;
+    int enable_audio_input, enable_midi, metering;
     uint32_t capacity, high, low, slice_us;
     uint64_t produced_base, output_origin, started, progress, last_frames;
     uint64_t consumer_started, consumer_base;

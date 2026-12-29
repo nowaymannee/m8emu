@@ -69,6 +69,8 @@ m8_session_result m8_session_replace(m8_session *s,m8_card *card,m8_session_fact
      * the discarded runtime, and must not play after the fresh boot. */
     m8_checkpoint_close(s);m8_demo_destroy(s->demo);m8rt_destroy(s->rt);
     s->rt=candidate.rt;candidate.rt=NULL;s->demo=candidate.demo;candidate.demo=NULL;
+    if (s->audio_input) (void)m8rt_set_audio_input(s->rt, 1);
+    if (s->midi) (void)m8rt_set_midi(s->rt, 1);
     m8_demo_bind(s->demo,s->rt,m8_session_pump,s);
     s->checkpoint=candidate.checkpoint;candidate.checkpoint=NULL;
     s->last_frames=candidate.last_frames;s->output_origin=candidate.output_origin;

@@ -42,6 +42,8 @@ const char *m8live_driver(m8live_audio *a);
 void m8live_mark_onset(m8live_audio *a, unsigned threshold);
 /* Muting keeps device consumption and guest pacing active. */
 void m8live_mute(m8live_audio *a, int muted);
+/* Enable optional per-sample metering (nonzero, peak, sum_squared) on write. */
+void m8live_set_metering(m8live_audio *a, int enabled);
 
 /* Producer-thread copy of pending S16LE frames. SIZE_MAX means insufficient
  * destination capacity. The producer must not write until the copy returns. */

@@ -52,7 +52,7 @@ typedef struct options {
     double seconds, queue_ms;
     unsigned slice_us, fps, render_stall_ms, display_kib, poll_ms, audio_frames;
     int headless, simulated, consumer_selected, demo, smoke, latency, read_only, play, no_play, overwrite, fullscreen, aot_timing, integer_scale, expect_silence, native_engine, native_boot;
-    int video_probe, host_info, vsync, title_stats, keypad, keypad_theme;
+    int video_probe, host_info, vsync, title_stats, keypad, keypad_theme, audio_in, midi;
     unsigned window_scale;
     const char *record_log;
     unsigned profile_hz;
@@ -139,6 +139,8 @@ static void usage(void) {
          "  --fps N                Maximum display updates, 10..120 (default: 60)\n"
          "  --poll-ms N            Main-thread sleep, 1..20 ms (default: " M8_STRING_VALUE(M8_NATIVE_POLL_MS) ")\n"
          "  --audio-frames N       SDL period hint, 64..4096 (default: 256)\n"
+         "  --audio-in             Enable live audio input capture for sampling\n"
+         "  --midi / --no-midi     Enable or disable host MIDI (default: on in GUI)\n"
          "  --guest-cpu N          Linux guest-thread CPU; default: scheduler\n"
          "  --profile-hz N         Guest-thread PC samples, 0..10000 (default: off)\n"
          "  --interpreter-profile PATH  Write portable interpreter PCs for this session\n"
@@ -187,7 +189,7 @@ static double number(const char *s) {
     return errno || end == s || *end || !isfinite(value) ? -1 : value;
 }
 static int parse(int argc, char **argv, options *o) {
-    *o = (options){.firmware=M8_DEFAULT_FIRMWARE, .seconds=-1, .queue_ms=M8_NATIVE_AUDIO_QUEUE_MS, .slice_us=3000, .fps=60, .display_kib=256, .poll_ms=M8_NATIVE_POLL_MS, .audio_frames=256, .native_engine=-1, .native_boot=-1, .vsync=-1, .keypad=-1, .keypad_theme=-1};
+    *o = (options){.firmware=M8_DEFAULT_FIRMWARE, .seconds=-1, .queue_ms=M8_NATIVE_AUDIO_QUEUE_MS, .slice_us=3000, .fps=60, .display_kib=256, .poll_ms=M8_NATIVE_POLL_MS, .audio_frames=256, .native_engine=-1, .native_boot=-1, .vsync=-1, .keypad=-1, .keypad_theme=-1, .midi=-1};
     unsigned media = 0;
     for (int i = 1; i < argc; ++i) {
         const char *a = argv[i];
@@ -196,6 +198,9 @@ static int parse(int argc, char **argv, options *o) {
         else if (!strcmp(a, "--fullscreen")) o->fullscreen = 1;
         else if (!strcmp(a, "--keypad")) o->keypad = 1;
         else if (!strcmp(a, "--no-keypad")) o->keypad = 0;
+        else if (!strcmp(a, "--audio-in")) o->audio_in = 1;
+        else if (!strcmp(a, "--midi")) o->midi = 1;
+        else if (!strcmp(a, "--no-midi")) o->midi = 0;
         else if (!strcmp(a, "--title-stats")) o->title_stats = 1;
         else if (!strcmp(a, "--integer-scale")) o->integer_scale = 1;
         else if (!strcmp(a, "--video-probe")) o->video_probe = 1;
@@ -646,7 +651,11 @@ int main(int argc, char **argv) {
     }
     signal(SIGINT, request_stop);
     signal(SIGTERM, request_stop);
-    m8_session s = {0};
+    m8_session s = {
+        .enable_audio_input = o.audio_in,
+        .enable_midi = o.midi >= 0 ? o.midi : (!o.headless && !o.smoke && !o.latency),
+        .metering = o.headless || o.latency || o.expect_silence || o.record_log != NULL,
+    };
     FILE *record = NULL;
     SDL_Window *stats_window = NULL;
     m8_keypad_window keypad = {0};
@@ -1157,6 +1166,8 @@ close:
         result = 1;
     }
     m8live_destroy(s.audio);
+    m8live_destroy(s.audio_input);
+    m8_host_midi_close(s.midi);
     m8_demo_destroy(s.demo);
     m8rt_destroy(s.rt);
     m8_host_aot_close(NULL, aot);

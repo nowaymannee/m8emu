@@ -16,6 +16,9 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <sys/clonefile.h>
+#endif
 
 #ifndef O_CLOEXEC
 #define O_CLOEXEC 0
@@ -24,7 +27,7 @@
 #define O_DIRECTORY 0
 #endif
 
-#define COPY_SIZE ((size_t)64 * 1024)
+#define COPY_SIZE ((size_t)256 * 1024)
 
 struct protected_file {
     char *path;
@@ -63,9 +66,23 @@ static char *absolute_path(const char *path)
     const char *home = getenv("HOME");
     if (!path) {
         const char *data = getenv("XDG_DATA_HOME");
+        const char *m8_data = getenv("M8_DATA_DIR");
         if (data && *data) expanded = append(data, "/m8-live/card.img");
-        else if (home && *home) expanded = append(home, "/.local/share/m8-live/card.img");
-        else { errno = ENOENT; return NULL; }
+        else if (m8_data && *m8_data) expanded = append(m8_data, "/card.img");
+        else if (home && *home) {
+#ifdef __APPLE__
+            char *legacy = append(home, "/.local/share/m8-live/card.img");
+            struct stat st;
+            if (legacy && lstat(legacy, &st) == 0) {
+                expanded = legacy;
+            } else {
+                free(legacy);
+                expanded = append(home, "/Library/Application Support/m8-live/card.img");
+            }
+#else
+            expanded = append(home, "/.local/share/m8-live/card.img");
+#endif
+        } else { errno = ENOENT; return NULL; }
     } else if (path[0] == '~' && (!path[1] || path[1] == '/')) {
         if (!home || !*home) { errno = ENOENT; return NULL; }
         expanded = append(home, path + 1);
@@ -169,8 +186,11 @@ static int stage_image(m8_card_platform *card, const char *target, size_t size,
         mode = st.st_mode & 0777;
     } else if (errno != ENOENT) { fail(card, "Cannot inspect card target: %s", strerror(errno)); goto done; }
     if (fchmod(fd, mode)) { fail(card, "Cannot set card file mode: %s", strerror(errno)); goto done; }
-    data = malloc(COPY_SIZE); check = malloc(COPY_SIZE);
-    if (!data || !check) { fail(card, "Cannot allocate card copy buffers"); goto done; }
+    const char *verify_env = getenv("M8_CARD_VERIFY_READBACK");
+    int verify_readback = verify_env && strcmp(verify_env, "1") == 0;
+    data = malloc(COPY_SIZE);
+    if (verify_readback) check = malloc(COPY_SIZE);
+    if (!data || (verify_readback && !check)) { fail(card, "Cannot allocate card copy buffers"); goto done; }
     for (size_t offset = 0; offset < size;) {
         size_t n = size - offset < COPY_SIZE ? size - offset : COPY_SIZE;
         if (reader(context, offset, data, n)) {
@@ -182,16 +202,18 @@ static int stage_image(m8_card_platform *card, const char *target, size_t size,
         offset += n;
     }
     if (fsync(fd)) { fail(card, "Cannot sync card file: %s", strerror(errno)); goto done; }
-    for (size_t offset = 0; offset < size;) {
-        size_t n = size - offset < COPY_SIZE ? size - offset : COPY_SIZE;
-        if (reader(context, offset, data, n)) {
-            fail(card, "Cannot reread card image at byte %zu", offset); goto done;
+    if (verify_readback) {
+        for (size_t offset = 0; offset < size;) {
+            size_t n = size - offset < COPY_SIZE ? size - offset : COPY_SIZE;
+            if (reader(context, offset, data, n)) {
+                fail(card, "Cannot reread card image at byte %zu", offset); goto done;
+            }
+            if (fd_read(&fd, offset, check, n)) {
+                fail(card, "Cannot verify card at byte %zu: %s", offset, strerror(errno)); goto done;
+            }
+            if (memcmp(data, check, n)) { fail(card, "Card verification failed at byte %zu", offset); goto done; }
+            offset += n;
         }
-        if (fd_read(&fd, offset, check, n)) {
-            fail(card, "Cannot verify card at byte %zu: %s", offset, strerror(errno)); goto done;
-        }
-        if (memcmp(data, check, n)) { fail(card, "Card verification failed at byte %zu", offset); goto done; }
-        offset += n;
     }
     if (close(fd)) { fd = -1; fail(card, "Cannot close staged card: %s", strerror(errno)); goto done; }
     fd = -1; result = 0;
@@ -353,6 +375,24 @@ static int protected_unchanged(m8_card_platform *card)
     }
     return 0;
 }
+#ifdef __APPLE__
+static int clone_backup(const char *source, const char *target, char **stage)
+{
+    static unsigned long seq = 0;
+    char suffix[64];
+    snprintf(suffix, sizeof(suffix), ".tmp.%lu.%lu", (unsigned long)getpid(), ++seq);
+    char *candidate = append(target, suffix);
+    if (!candidate) return -1;
+    /* APFS clonefile does not touch source st_ctime, keeping source_unchanged() happy. */
+    if (clonefile(source, candidate, 0) != 0) {
+        free(candidate);
+        return -1;
+    }
+    *stage = candidate;
+    return 0;
+}
+#endif
+
 int m8_card_platform_save(m8_card_platform *card, size_t size,
                          m8_card_platform_reader reader, void *context)
 {
@@ -363,7 +403,14 @@ int m8_card_platform_save(m8_card_platform *card, size_t size,
         return fail(card, "Card size changed: source=%zu, session=%zu", m8_card_platform_size(card), size);
     char *current_stage = NULL, *backup_stage = NULL;
     int result = stage_image(card, card->path, size, reader, context, &current_stage);
-    if (!result) result = stage_image(card, card->backup, size, fd_read, &card->source_fd, &backup_stage);
+    if (!result) {
+#ifdef __APPLE__
+        if (clone_backup(card->path, card->backup, &backup_stage) != 0)
+            result = stage_image(card, card->backup, size, fd_read, &card->source_fd, &backup_stage);
+#else
+        result = stage_image(card, card->backup, size, fd_read, &card->source_fd, &backup_stage);
+#endif
+    }
     if (!result) result = source_unchanged(card);
     if (!result) result = publish(card, &backup_stage, card->backup);
     if (!result) result = publish(card, &current_stage, card->path);
