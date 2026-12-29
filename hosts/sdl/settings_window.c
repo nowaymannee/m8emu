@@ -218,8 +218,17 @@ bool m8_settings_event(m8_settings_window *s,const SDL_Event *e) {
     return false;
 }
 void m8_settings_update(m8_settings_window *s,m8_worker *worker,m8live_audio *output,const m8_worker_state *state) {
-    if(!s->window||!state->ready)return;
+    if(!state->ready)return;
     if(s->sample_epoch!=state->session_epoch){s->sample_epoch=state->session_epoch;s->sample_ns=0;s->realtime=-1;}
+    uint64_t now=SDL_GetTicksNS();
+    if(state->session_paused){s->realtime=-1;s->sample_ns=0;}
+    else if(!s->sample_ns){s->sample_ns=now;s->sample_frames=state->frames;s->sample_service=state->service_seconds;}
+    else if(now-s->sample_ns>=500000000) {
+        double seconds=state->service_seconds-s->sample_service;
+        s->realtime=seconds>0&&state->frames>=s->sample_frames?(state->frames-s->sample_frames)/44100.0/seconds:-1;
+        s->sample_ns=now;s->sample_frames=state->frames;s->sample_service=state->service_seconds;
+    }
+    if(!s->window)return;
     s->retained_ns=state->session_committed_ns;
     s->retained_before_launch=state->session_committed_ns&&!state->session_captures;
     SDL_strlcpy(s->storage_error,state->session_error,sizeof s->storage_error);
@@ -247,14 +256,6 @@ void m8_settings_update(m8_settings_window *s,m8_worker *worker,m8live_audio *ou
         }
     }
     if(*state->audio_error)SDL_strlcpy(s->error,state->audio_error,sizeof s->error);
-    uint64_t now=SDL_GetTicksNS();
-    if(state->session_paused){s->realtime=-1;s->sample_ns=0;}
-    else if(!s->sample_ns){s->sample_ns=now;s->sample_frames=state->frames;s->sample_service=state->service_seconds;}
-    else if(now-s->sample_ns>=500000000) {
-        double seconds=state->service_seconds-s->sample_service;
-        s->realtime=seconds>0&&state->frames>=s->sample_frames?(state->frames-s->sample_frames)/44100.0/seconds:-1;
-        s->sample_ns=now;s->sample_frames=state->frames;s->sample_service=state->service_seconds;
-    }
 }
 static void option(m8_text_ui *u,float y,const char *label,const char *value,int previous,int next) {
     float x=m8_ui_text(u,20,y,label,u->colors.muted);

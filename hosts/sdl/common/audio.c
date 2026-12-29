@@ -23,6 +23,7 @@ struct m8live_audio {
     _Atomic int running;
     SDL_Thread *simulation_thread;
     SDL_AudioStream *stream;
+    SDL_AudioDeviceID device_id;
     char error[256], driver[64];
 };
 
@@ -128,6 +129,55 @@ static int simulate(void *userdata) {
     return 0;
 }
 
+#ifdef __ANDROID__
+static SDL_AudioStream *open_android_playback(m8live_audio *a,
+                                              SDL_AudioDeviceID req_dev,
+                                              SDL_AudioDeviceID *out_dev,
+                                              SDL_AudioSpec *out_format,
+                                              int *out_frames,
+                                              char *error, size_t error_cap) {
+    /* SDL3 defaults NULL specs to 44.1 kHz S16LE, which causes Android's
+     * 48 kHz F32 FastMixer HAL to deny AUDIO_OUTPUT_FLAG_FAST. Request the
+     * HAL's native format explicitly and let the audio stream convert/resample
+     * from 44.1 kHz S16LE. */
+    SDL_AudioSpec input = {SDL_AUDIO_S16LE, 2, 44100};
+    SDL_AudioSpec want = {SDL_AUDIO_F32LE, 2, 48000};
+    SDL_AudioDeviceID dev = SDL_OpenAudioDevice(req_dev, &want);
+    if (!dev) {
+        SDL_strlcpy(error, SDL_GetError(), error_cap);
+        return NULL;
+    }
+    if (!SDL_PauseAudioDevice(dev)) {
+        SDL_strlcpy(error, SDL_GetError(), error_cap);
+        SDL_CloseAudioDevice(dev);
+        return NULL;
+    }
+    if (!SDL_GetAudioDeviceFormat(dev, out_format, out_frames)) {
+        SDL_strlcpy(error, SDL_GetError(), error_cap);
+        SDL_CloseAudioDevice(dev);
+        return NULL;
+    }
+    SDL_Log("m8emu: audio device opened freq=%d format=0x%x channels=%d frames=%d",
+            out_format->freq, (unsigned)out_format->format,
+            out_format->channels, *out_frames);
+    SDL_AudioStream *stream = SDL_CreateAudioStream(&input, out_format);
+    if (!stream) {
+        SDL_strlcpy(error, SDL_GetError(), error_cap);
+        SDL_CloseAudioDevice(dev);
+        return NULL;
+    }
+    if (!SDL_SetAudioStreamGetCallback(stream, callback, a) ||
+        !SDL_BindAudioStream(dev, stream)) {
+        SDL_strlcpy(error, SDL_GetError(), error_cap);
+        SDL_DestroyAudioStream(stream);
+        SDL_CloseAudioDevice(dev);
+        return NULL;
+    }
+    *out_dev = dev;
+    return stream;
+}
+#endif
+
 m8live_audio *m8live_create(uint32_t capacity, int sdl) {
     if (!capacity || capacity > 44100 * 2) return NULL;
     m8live_audio *a = calloc(1, sizeof(*a));
@@ -146,13 +196,21 @@ m8live_audio *m8live_create(uint32_t capacity, int sdl) {
 #endif
         if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) goto error;
         a->sdl_initialized = 1;
-        SDL_AudioSpec input = {SDL_AUDIO_S16LE, 2, 44100}, device;
+        SDL_AudioSpec device;
+        int frames = 0;
+#ifdef __ANDROID__
+        a->stream = open_android_playback(a, SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,
+                                          &a->device_id, &device, &frames,
+                                          a->error, sizeof(a->error));
+        if (!a->stream) return a;
+#else
+        SDL_AudioSpec input = {SDL_AUDIO_S16LE, 2, 44100};
         a->stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,
                                               &input, callback, a);
         if (!a->stream) goto error;
-        int frames = 0;
         if (!SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(a->stream), &device, &frames))
             goto error;
+#endif
         a->device_frames = (uint32_t)frames;
         a->device_rate = (uint32_t)device.freq;
         const char *driver = SDL_GetCurrentAudioDriver();
@@ -168,24 +226,36 @@ error:
     return a;
 }
 
-struct m8live_output { SDL_AudioStream *stream; uint32_t rate,frames; };
+struct m8live_output { SDL_AudioStream *stream; SDL_AudioDeviceID device_id; uint32_t rate,frames; };
 m8live_output *m8live_output_prepare(m8live_audio *a,uint32_t device,char *error,size_t capacity) {
     if(!a||!a->sdl_initialized){SDL_strlcpy(error,"Audio device selection requires SDL playback.",capacity);return NULL;}
     m8live_output *output=calloc(1,sizeof *output);
     if(!output){SDL_strlcpy(error,"Cannot allocate audio output.",capacity);return NULL;}
-    SDL_AudioSpec input={SDL_AUDIO_S16LE,2,44100},format;int frames=0;
+    SDL_AudioSpec format;int frames=0;
+#ifdef __ANDROID__
+    output->stream=open_android_playback(a,device?device:SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,
+                                         &output->device_id,&format,&frames,error,capacity);
+    if(!output->stream){m8live_output_discard(output);return NULL;}
+#else
+    SDL_AudioSpec input={SDL_AUDIO_S16LE,2,44100};
     output->stream=SDL_OpenAudioDeviceStream(device?device:SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,&input,callback,a);
     if(!output->stream||!SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(output->stream),&format,&frames)) {
         SDL_strlcpy(error,SDL_GetError(),capacity);m8live_output_discard(output);return NULL;
     }
+#endif
     output->rate=(uint32_t)format.freq;output->frames=(uint32_t)frames;return output;
 }
 void m8live_output_discard(m8live_output *output) {
-    if(output){SDL_DestroyAudioStream(output->stream);free(output);}
+    if(output){
+        if(output->stream)SDL_DestroyAudioStream(output->stream);
+        if(output->device_id)SDL_CloseAudioDevice(output->device_id);
+        free(output);
+    }
 }
 int m8live_output_apply(m8live_audio *a,m8live_output *output,int running,char *error,size_t capacity) {
     if(!a||!output)return -1;
     SDL_AudioStream *previous=a->stream;
+    SDL_AudioDeviceID previous_device=a->device_id;
     /* Destroy waits for the previous callback. Both consumers must never read
      * the single-consumer ring at the same time. Device opening is already done. */
     if(!SDL_PauseAudioStreamDevice(previous)) {
@@ -196,8 +266,11 @@ int m8live_output_apply(m8live_audio *a,m8live_output *output,int running,char *
         SDL_strlcpy(error,SDL_GetError(),capacity);m8live_output_discard(output);
         SDL_ResumeAudioStreamDevice(previous);return -1;
     }
-    a->stream=output->stream;a->device_rate=output->rate;a->device_frames=output->frames;
-    output->stream=NULL;free(output);SDL_DestroyAudioStream(previous);return 0;
+    a->stream=output->stream;a->device_id=output->device_id;a->device_rate=output->rate;a->device_frames=output->frames;
+    output->stream=NULL;output->device_id=0;free(output);
+    SDL_DestroyAudioStream(previous);
+    if(previous_device)SDL_CloseAudioDevice(previous_device);
+    return 0;
 }
 
 m8live_audio *m8live_input_create(uint32_t capacity) {
@@ -280,6 +353,9 @@ void m8live_destroy(m8live_audio *a) {
     m8live_pause(a);
     if (a->stream) {
         SDL_DestroyAudioStream(a->stream);
+    }
+    if (a->device_id) {
+        SDL_CloseAudioDevice(a->device_id);
     }
     if (a->sdl_initialized) SDL_QuitSubSystem(SDL_INIT_AUDIO);
     free(a->ring);

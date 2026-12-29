@@ -201,7 +201,7 @@ static double number(const char *s) {
 static int parse(int argc, char **argv, options *o) {
     *o = (options){.firmware=M8_DEFAULT_FIRMWARE, .seconds=-1, .queue_ms=M8_NATIVE_AUDIO_QUEUE_MS, .slice_us=3000, .fps=60, .display_kib=256, .poll_ms=M8_NATIVE_POLL_MS, .audio_frames=256, .native_engine=-1, .native_boot=-1, .vsync=-1,
 #ifdef __ANDROID__
-        .keypad=1, .keypad_theme=-1, .midi=1
+        .keypad=0, .keypad_theme=-1, .midi=1
 #else
         .keypad=-1, .keypad_theme=-1, .midi=-1
 #endif
@@ -744,6 +744,7 @@ int main(int argc, char **argv) {
     int rendered = 0, gamepads = 0, result = 1;
 #ifdef __ANDROID__
     int android_bg_paused = 0;
+    uint64_t last_android_log = 0;
 #endif
     int smoke_down = 0, smoke_up = 0, smoke_checked = 0;
     unsigned initial_x = 0, initial_y = 0;
@@ -792,6 +793,23 @@ int main(int argc, char **argv) {
     ctx.conf = config_initialize((char *)o.config);
     m8_handheld_config_defaults(&ctx.conf);
     if (!o.smoke && !o.headless) config_read(&ctx.conf);
+#ifdef __ANDROID__
+    /* Titan 2 physical keyboard Option A layout + DEL (OPT+EDIT delete combo). */
+    ctx.conf.key_up = SDL_SCANCODE_W;
+    ctx.conf.key_left = SDL_SCANCODE_A;
+    ctx.conf.key_down = SDL_SCANCODE_S;
+    ctx.conf.key_right = SDL_SCANCODE_D;
+    ctx.conf.key_opt = SDL_SCANCODE_K;
+    ctx.conf.key_opt_alt = SDL_SCANCODE_I;
+    ctx.conf.key_edit = SDL_SCANCODE_L;
+    ctx.conf.key_edit_alt = SDL_SCANCODE_O;
+    ctx.conf.key_select = SDL_SCANCODE_LSHIFT;
+    ctx.conf.key_select_alt = SDL_SCANCODE_V;
+    ctx.conf.key_start = SDL_SCANCODE_SPACE;
+    ctx.conf.key_start_alt = SDL_SCANCODE_RETURN;
+    ctx.conf.key_delete = SDL_SCANCODE_BACKSPACE;
+    ctx.conf.key_reset = SDL_SCANCODE_R;
+#endif
     if (o.integer_scale) ctx.conf.integer_scaling = 1;
     ctx.conf.audio_enabled = 1;
     ctx.app_state = RUN; ctx.device_connected = 1;
@@ -1051,6 +1069,9 @@ int main(int argc, char **argv) {
     unsigned latency_phase = 0;
     int stalled = 0;
     last_status = s.started;
+#ifdef __ANDROID__
+    last_android_log = s.started;
+#endif
     printf("M8 Native 6.5.2C threaded local / %s; firmware=%s card=%s\n", m8live_driver(s.audio),
            o.firmware, card ? m8_card_path(card) : o.demo ? "temporary demo" : o.image);
     fflush(stdout);
@@ -1192,6 +1213,22 @@ int main(int argc, char **argv) {
                 snprintf(title,sizeof title,"M8 / %s",retained);SDL_SetWindowTitle(stats_window,title);
             }
         }
+#ifdef __ANDROID__
+        if (now-last_android_log >= UINT64_C(2000000000)) {
+            double rt_ratio = settings.realtime > 0.0 ? settings.realtime : 0.0;
+            uint64_t total_guest = state.native_engine.region_guest + state.native_engine.step_guest;
+            double jit_pct = total_guest ? (100.0 * (double)state.native_engine.region_guest / (double)total_guest) : 0.0;
+            SDL_Log("m8emu: realtime=%.1f%% (%.2fx) xruns=%" PRIu64 " missing=%" PRIu64
+                    " rate=%" PRIu64 " frames=%" PRIu64 " jit_pct=%.1f%%",
+                    rt_ratio * 100.0, rt_ratio,
+                    s.audio ? m8live_get(s.audio, 4) : 0,
+                    s.audio ? m8live_get(s.audio, 5) : 0,
+                    s.audio ? m8live_get(s.audio, 11) : 0,
+                    s.audio ? m8live_get(s.audio, 10) : 0,
+                    jit_pct);
+            last_android_log = now;
+        }
+#endif
         SDL_DelayNS((uint64_t)o.poll_ms*1000000);
     }
     double main_end = m8_thread_seconds();
@@ -1261,7 +1298,13 @@ close:
         snprintf(error, sizeof error, "Guest profile close failed: error=%d", errno);
         result = 1;
     }
-    if (result) fprintf(stderr, "first_failure=%s\n", *error ? error : *s.error ? s.error : "Native application failed");
+    if (result) {
+        const char *failure = *error ? error : *s.error ? s.error : "Native application failed";
+        fprintf(stderr, "first_failure=%s\n", failure);
+#ifdef __ANDROID__
+        SDL_Log("m8emu: first_failure=%s", failure);
+#endif
+    }
     m8_worker_destroy(worker);
     m8_checkpoint_close(&s);
     if (capture.file && fclose(capture.file)) {

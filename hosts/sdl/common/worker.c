@@ -326,6 +326,7 @@ static int run(void *context) {
             if(input(w)<0){fail(w,"Retained session input failed");break;}
             if(w->resume) {
                 s->checkpoint->paused=0;s->resume_paused=0;w->resume=0;
+                s->progress=SDL_GetTicksNS();
                 if(m8_session_fill(s,1)<0||m8live_start(s->audio)<0){fail(w,"Retained session audio start failed");break;}
             } else SDL_Delay(2);
         } else if (m8_session_step(s) < 0) { fail(w, s->error); break; }

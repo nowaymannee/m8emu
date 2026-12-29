@@ -20,10 +20,12 @@ static void native_presentation_changed(void *context) {
 }
 #endif
 
+#ifndef __ANDROID__
 static float footer_height(const m8_keypad_window *pad) {
     int width=0;SDL_GetWindowSize(pad->display,&width,NULL);
     return pad->footer_ratio>0?width*pad->footer_ratio:28*m8_ui_point_scale(pad->display);
 }
+#endif
 static float screen_aspect(const m8_keypad_window *pad) {
     SDL_Texture *screen=m8_render_screen_texture(pad->renderer);
     float w=0,h=0;
@@ -36,6 +38,16 @@ static void android_layout(const m8_keypad_window *pad, int w, int h,
     float fw = (float)(w > 0 ? w : 1);
     float fh = (float)(h > 0 ? h : 1);
     float s_aspect = screen_aspect(pad);
+    if (!pad->controls_visible) {
+        /* Fullscreen M8 display: fill the window preserving aspect ratio.
+         * On 1440x1440, 480x320 fills 1440x960 at exact 3x integer scale centered. */
+        float sw = SDL_min(fw, fh * s_aspect);
+        float sh = sw / s_aspect;
+        if (screen) *screen = (SDL_FRect){(fw - sw) * 0.5f, (fh - sh) * 0.5f, sw, sh};
+        if (keys)   *keys   = (SDL_FRect){0};
+        if (footer) *footer = (SDL_FRect){0};
+        return;
+    }
     float key_ratio = (float)M8_KEYPAD_HEIGHT / (float)M8_KEYPAD_WIDTH;
     float base_footer = 24.0f * m8_ui_point_scale(pad->display);
     float footer_h = SDL_clamp(base_footer, 18.0f, fh * 0.08f);
@@ -112,11 +124,9 @@ void m8_keypad_window_open(m8_keypad_window *pad,SDL_Window *display,int choice,
     m8_render_embed(pad->renderer);
 #ifdef __ANDROID__
     (void)choice;
-    float key_ratio=(float)M8_KEYPAD_HEIGHT/M8_KEYPAD_WIDTH;
-    float footer=footer_height(pad);
-    pad->controls_visible=true;
-    pad->footer_ratio=footer/SDL_max(w,1);
-    m8_render_chrome(key_ratio,pad->footer_ratio);
+    pad->controls_visible=false;
+    pad->footer_ratio=0;
+    m8_render_chrome(0,0);
 #else
     bool visible=choice>=0?choice!=0:pad->preferences.controls;
     float key_ratio=visible?(float)M8_KEYPAD_HEIGHT/M8_KEYPAD_WIDTH:0;
@@ -163,7 +173,7 @@ void m8_keypad_window_visible(m8_keypad_window *pad,bool visible) {
 #ifdef __ANDROID__
     (void)visible;
     if(!pad->window)return;
-    pad->controls_visible=true;
+    pad->controls_visible=false;
     pad->dirty=true;
 #else
     if(!pad->window||visible==pad->controls_visible)return;
@@ -255,12 +265,20 @@ bool m8_keypad_window_event(m8_keypad_window *pad, const SDL_Event *event) {
         if(fullscreen)return false;
         {
 #ifdef __ANDROID__
-            int ww=0,wh=0;SDL_GetWindowSize(pad->window,&ww,&wh);
-            SDL_FRect footer_rect={0};android_layout(pad,ww,wh,NULL,NULL,&footer_rect);
-            float footer_top=footer_rect.y;
+            if(pad->controls_visible) {
+                int ww=0,wh=0;SDL_GetWindowSize(pad->window,&ww,&wh);
+                SDL_FRect footer_rect={0};android_layout(pad,ww,wh,NULL,NULL,&footer_rect);
+                if(footer_rect.h>0&&event->button.y>=footer_rect.y) {
+                    if(event->button.button==SDL_BUTTON_LEFT) {
+                        int action=m8_ui_pointer(&pad->ui,event->button.x,event->button.y);
+                        if(action==1)pad->settings_requested=true;
+                        if(action==2)pad->about_requested=true;
+                    }
+                    pad->dirty=true;return true;
+                }
+            }
 #else
             float footer_top=viewport.y+viewport.h;
-#endif
             if(event->button.y>=footer_top) {
                 if(event->button.button==SDL_BUTTON_LEFT) {
                     int action=m8_ui_pointer(&pad->ui,event->button.x,event->button.y);
@@ -269,6 +287,7 @@ bool m8_keypad_window_event(m8_keypad_window *pad, const SDL_Event *event) {
                 }
                 pad->dirty=true;return true;
             }
+#endif
         }
         if (pad->controls_visible && m8_keypad_pointer_down(&pad->keys, &viewport, UINT64_MAX, event->button.button,
                                   event->button.x, event->button.y)) {
@@ -303,11 +322,19 @@ bool m8_keypad_window_event(m8_keypad_window *pad, const SDL_Event *event) {
             float x = event->tfinger.x * width, y = event->tfinger.y * height;
             if(fullscreen)return false;
 #ifdef __ANDROID__
-            SDL_FRect footer_rect={0};android_layout(pad,width,height,NULL,NULL,&footer_rect);
-            float footer_top=footer_rect.y;
+            if(pad->controls_visible) {
+                SDL_FRect footer_rect={0};android_layout(pad,width,height,NULL,NULL,&footer_rect);
+                if(event->type==SDL_EVENT_FINGER_DOWN&&footer_rect.h>0&&y>=footer_rect.y) {
+                    int action=m8_ui_pointer(&pad->ui,x,y);
+                    if(action==1)pad->settings_requested=true;
+                    if(action==2)pad->about_requested=true;
+                    pad->dirty=true;
+                } else if (event->type == SDL_EVENT_FINGER_DOWN)
+                    m8_keypad_pointer_down(&pad->keys, &viewport, event->tfinger.touchID, event->tfinger.fingerID, x, y);
+                else m8_keypad_pointer_move(&pad->keys, &viewport, event->tfinger.touchID, event->tfinger.fingerID, x, y);
+            }
 #else
             float footer_top=viewport.y+viewport.h;
-#endif
             if(event->type==SDL_EVENT_FINGER_DOWN&&y>=footer_top) {
                 int action=m8_ui_pointer(&pad->ui,x,y);
                 if(action==1)pad->settings_requested=true;
@@ -316,6 +343,7 @@ bool m8_keypad_window_event(m8_keypad_window *pad, const SDL_Event *event) {
             } else if (pad->controls_visible && event->type == SDL_EVENT_FINGER_DOWN)
                 m8_keypad_pointer_down(&pad->keys, &viewport, event->tfinger.touchID, event->tfinger.fingerID, x, y);
             else m8_keypad_pointer_move(&pad->keys, &viewport, event->tfinger.touchID, event->tfinger.fingerID, x, y);
+#endif
             handled = true;
         }
         handled |= event->tfinger.windowID == id;
@@ -343,22 +371,36 @@ bool m8_keypad_window_draw(m8_keypad_window *pad,uint8_t external_held) {
     SDL_SetRenderLogicalPresentation(renderer,0,0,SDL_LOGICAL_PRESENTATION_DISABLED);
     SDL_SetRenderViewport(renderer,NULL);
     m8_text_ui *ui=&pad->ui;
+#ifdef __ANDROID__
+    int w=0,h=0;SDL_GetRenderOutputSize(renderer,&w,&h);
+    bool show_chrome=pad->controls_visible;
+    float scale=1.0f;
+    if(show_chrome) {
+        if(!m8_ui_begin(ui,renderer,pad->theme))return false;
+        scale=ui->display_scale;
+    } else {
+        SDL_SetRenderClipRect(renderer,NULL);
+        SDL_SetRenderDrawColor(renderer,0,0,0,255);
+        SDL_RenderClear(renderer);
+    }
+    pad->screen_aspect=screen_aspect(pad);
+    SDL_FRect screen={0},keys={0},footer_rect={0};
+    if(!show_chrome) {
+        android_layout(pad,w,h,&screen,&keys,&footer_rect);
+    } else {
+        int win_w=0,win_h=0;SDL_GetWindowSize(pad->window,&win_w,&win_h);
+        android_layout(pad,win_w,win_h,&screen,&keys,&footer_rect);
+        float density=SDL_GetWindowPixelDensity(pad->window);
+        screen.x*=density;screen.y*=density;screen.w*=density;screen.h*=density;
+        keys.x*=density;keys.y*=density;keys.w*=density;keys.h*=density;
+        footer_rect.x*=density;footer_rect.y*=density;footer_rect.w*=density;footer_rect.h*=density;
+    }
+#else
     if(!m8_ui_begin(ui,renderer,pad->theme))return false;
     int w=0,h=0;SDL_GetRenderOutputSize(renderer,&w,&h);
     float scale=ui->display_scale;
-#ifdef __ANDROID__
-    pad->controls_visible=true;
-    int win_w=0,win_h=0;SDL_GetWindowSize(pad->window,&win_w,&win_h);
-    pad->screen_aspect=screen_aspect(pad);
-    SDL_FRect screen={0},keys={0},footer_rect={0};
-    android_layout(pad,win_w,win_h,&screen,&keys,&footer_rect);
-    float density=SDL_GetWindowPixelDensity(pad->window);
-    screen.x*=density;screen.y*=density;screen.w*=density;screen.h*=density;
-    keys.x*=density;keys.y*=density;keys.w*=density;keys.h*=density;
-    footer_rect.x*=density;footer_rect.y*=density;footer_rect.w*=density;footer_rect.h*=density;
-    bool fullscreen=false;
-#else
     bool fullscreen=m8_render_fullscreen(pad->window);
+    bool show_chrome=!fullscreen;
     float aspect=screen_aspect(pad);
     if(!fullscreen&&SDL_fabsf(aspect-pad->screen_aspect)>.0001f) {
         int width=0;SDL_GetWindowSize(pad->window,&width,NULL);
@@ -384,11 +426,16 @@ bool m8_keypad_window_draw(m8_keypad_window *pad,uint8_t external_held) {
     if(pad->resetting) {
         SDL_SetRenderDrawColor(renderer,0,0,0,255);
         SDL_RenderFillRect(renderer,&screen);
-    } else if(texture&&!SDL_RenderTexture(renderer,texture,NULL,&screen))return false;
-    if(!fullscreen&&pad->controls_visible&&keys.w>=1&&keys.h>=1&&
+    } else if(texture) {
+#ifdef __ANDROID__
+        SDL_SetTextureScaleMode(texture,SDL_SCALEMODE_NEAREST);
+#endif
+        if(!SDL_RenderTexture(renderer,texture,NULL,&screen))return false;
+    }
+    if(show_chrome&&pad->controls_visible&&keys.w>=1&&keys.h>=1&&
        !m8_keypad_render(&pad->drawing,&pad->keys,renderer,&keys,external_held,pad->theme))return false;
     SDL_SetRenderScale(renderer,scale,scale);
-    if(!fullscreen) {
+    if(show_chrome) {
         if(pad->controls_visible&&pad->hints) {
             const uint8_t codes[]={M8_KEYPAD_UP,M8_KEYPAD_OPTION,M8_KEYPAD_EDIT,M8_KEYPAD_LEFT,
                 M8_KEYPAD_DOWN,M8_KEYPAD_RIGHT,M8_KEYPAD_SHIFT,M8_KEYPAD_PLAY};
