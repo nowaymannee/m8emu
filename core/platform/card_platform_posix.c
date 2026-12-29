@@ -115,6 +115,9 @@ static int regular_path(m8_card_platform *card, const char *path, int missing_ok
 }
 static int make_directories(m8_card_platform *card)
 {
+    struct stat existing;
+    if (stat(card->directory, &existing) == 0 && S_ISDIR(existing.st_mode))
+        return 0;
     char *path = append(card->directory, "");
     if (!path) return fail(card, "Cannot allocate card directory path");
     for (char *p = path + 1;; p++) {
@@ -141,7 +144,7 @@ static int durable_directory(m8_card_platform *card)
     int result = fsync(fd), error = errno;
     close(fd);
     /* Match the existing host policy where directory fsync is unsupported. */
-    if (result && error != EINVAL && error != ENOTSUP)
+    if (result && error != EINVAL && error != ENOTSUP && error != EOPNOTSUPP)
         return fail(card, "Cannot sync card directory: %s", strerror(error));
     return 0;
 }
@@ -166,6 +169,24 @@ static int write_all(int fd, const unsigned char *data, size_t n)
     }
     return 0;
 }
+#ifdef __ANDROID__
+static void write_card_stamp(const char *card_path)
+{
+    struct stat st;
+    if (stat(card_path, &st) != 0) return;
+    char *stamp_path = append(card_path, ".stamp");
+    if (!stamp_path) return;
+    int fd = open(stamp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+        char buf[64];
+        int len = snprintf(buf, sizeof buf, "%lld %lld\n",
+                           (long long)st.st_size, (long long)st.st_mtime);
+        if (len > 0 && (size_t)len < sizeof buf) (void)write_all(fd, (const unsigned char *)buf, (size_t)len);
+        close(fd);
+    }
+    free(stamp_path);
+}
+#endif
 static void remove_stage(char **path)
 {
     if (*path) { unlink(*path); free(*path); *path = NULL; }
@@ -185,7 +206,17 @@ static int stage_image(m8_card_platform *card, const char *target, size_t size,
         if (!S_ISREG(st.st_mode)) { fail(card, "Card target must be a regular file: %s", target); goto done; }
         mode = st.st_mode & 0777;
     } else if (errno != ENOENT) { fail(card, "Cannot inspect card target: %s", strerror(errno)); goto done; }
-    if (fchmod(fd, mode)) { fail(card, "Cannot set card file mode: %s", strerror(errno)); goto done; }
+    if (fchmod(fd, mode)) {
+#ifdef __ANDROID__
+        if (errno != EPERM && errno != EOPNOTSUPP && errno != ENOSYS) {
+            fail(card, "Cannot set card file mode: %s", strerror(errno));
+            goto done;
+        }
+#else
+        fail(card, "Cannot set card file mode: %s", strerror(errno));
+        goto done;
+#endif
+    }
     const char *verify_env = getenv("M8_CARD_VERIFY_READBACK");
     int verify_readback = verify_env && strcmp(verify_env, "1") == 0;
     data = malloc(COPY_SIZE);
@@ -282,6 +313,9 @@ m8_card_platform *m8_card_platform_open(const char *path, int read_only, int cre
         fail(card, "Cannot open nonempty regular card: %s", card->path); goto failed;
     }
     card->read_only |= !(card->source_stat.st_mode & 0222) || access(card->path, W_OK) != 0;
+#ifdef __ANDROID__
+    if (!card->read_only) write_card_stamp(card->path);
+#endif
     return card;
 failed:
     if (error && error_capacity) snprintf(error, error_capacity, "%s", card->error);
@@ -414,6 +448,9 @@ int m8_card_platform_save(m8_card_platform *card, size_t size,
     if (!result) result = source_unchanged(card);
     if (!result) result = publish(card, &backup_stage, card->backup);
     if (!result) result = publish(card, &current_stage, card->path);
+#ifdef __ANDROID__
+    if (!result) write_card_stamp(card->path);
+#endif
     remove_stage(&current_stage); remove_stage(&backup_stage);
     return result;
 }
@@ -582,6 +619,9 @@ int m8_card_platform_replace(m8_card_platform *card,const void *bytes,size_t siz
     close(card->source_fd);card->source_fd=next_fd;next_fd=-1;card->source_stat=next_stat;card->error[0]=0;
     if(fstat(card->source_fd,&card->source_stat))fail(card,"Card replaced; cannot refresh identity: %s",strerror(errno));
     else durable_directory(card);
+#ifdef __ANDROID__
+    write_card_stamp(card->path);
+#endif
     result=0;
 done:
     if(next_fd>=0)close(next_fd);

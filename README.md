@@ -60,9 +60,18 @@ Input assumes a physical QWERTY keyboard (there is no on-screen touch keypad ove
 | DELETE | `BACKSPACE` |
 | RESET | `R` |
 
+## SD Card (`card.img`)
+
+- First boot seeds a **`128 MiB` FAT16** `card.img` (large enough for the M8 Community Starter Pack, bundles, themes, and sample libraries).
+- On Android, `card.img` is stored in `/sdcard/Android/data/com.m8emu.app/files/card.img` — accessible **without root** via:
+  - Android's **Files** app under the **m8emu** storage provider (`M8DocumentsProvider`).
+  - USB MTP or `adb push`/`adb pull` directly to `/sdcard/Android/data/com.m8emu.app/files/`.
+- Replacing `card.img` externally automatically clears stale session snapshots (`card.img.session*`) on next launch so the new card loads cleanly.
+- Upgrading from `v0.4.0-android.1` automatically migrates existing private `card.img` and `card.img.settings.nor` data into external app storage on first launch.
+
 ## Install
 
-Grab the signed firmware-free `arm64-v8a` APK from [Releases](https://github.com/nowaymannee/m8emu/releases/tag/v0.4.0-android.1).
+Grab the signed firmware-free `arm64-v8a` APK from [Releases](https://github.com/nowaymannee/m8emu/releases/tag/v0.4.0-android.2).
 
 If upgrading from a debug-signed build, back up `card.img` and uninstall the debug APK first (different signing key).
 

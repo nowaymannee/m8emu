@@ -18,8 +18,11 @@ import android.view.WindowManager;
 
 import org.libsdl.app.SDLActivity;
 
+import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.FileReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.Set;
@@ -85,9 +88,6 @@ public class M8Activity extends SDLActivity {
             return;
         }
 
-        String dataDir = getFilesDir().getAbsolutePath();
-        nativeSetEnv("M8_DATA_DIR", dataDir);
-
         initMidi();
 
         String existingFirmware = findExistingFirmware();
@@ -109,6 +109,13 @@ public class M8Activity extends SDLActivity {
 
         if (mCancelled || mFirmwarePath == null) {
             return;
+        }
+
+        File dataDir = getStorageDir(this);
+        migrateLegacyCardIfNeeded(getFilesDir(), dataDir);
+        invalidateStaleSessionIfCardReplaced(dataDir);
+        if (!mBrokenLibraries) {
+            nativeSetEnv("M8_DATA_DIR", dataDir.getAbsolutePath());
         }
 
         super.main();
@@ -146,7 +153,147 @@ public class M8Activity extends SDLActivity {
             return binFile.getAbsolutePath();
         }
 
+        File extDir = getStorageDir(this);
+        if (!extDir.equals(filesDir)) {
+            File extHex = new File(extDir, FIRMWARE_HEX);
+            if (extHex.isFile() && extHex.length() > 0) {
+                return extHex.getAbsolutePath();
+            }
+            File extBin = new File(extDir, FIRMWARE_BIN);
+            if (extBin.isFile() && extBin.length() > 0) {
+                return extBin.getAbsolutePath();
+            }
+        }
+
         return null;
+    }
+
+    static File getStorageDir(Context context) {
+        File ext = context.getExternalFilesDir(null);
+        if (ext != null && (ext.isDirectory() || ext.mkdirs())) {
+            return ext;
+        }
+        return context.getFilesDir();
+    }
+
+    static void clearSessionFiles(File dataDir) {
+        String[] names = {
+            "card.img.session",
+            "card.img.session.0",
+            "card.img.session.1",
+            "card.img.bak",
+            "card.img.stamp"
+        };
+        for (String name : names) {
+            File f = new File(dataDir, name);
+            if (f.exists() && !f.delete()) {
+                Log.w(TAG, "Could not delete stale session file: " + f.getAbsolutePath());
+            }
+        }
+    }
+
+    private static boolean copyFileAtomic(File src, File dst) {
+        File tmp = new File(dst.getParentFile(), dst.getName() + ".tmp");
+        try (FileInputStream in = new FileInputStream(src);
+             FileOutputStream out = new FileOutputStream(tmp)) {
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                if (n > 0) {
+                    out.write(buf, 0, n);
+                }
+            }
+            out.getFD().sync();
+        } catch (IOException e) {
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
+            Log.e(TAG, "Failed copying " + src.getAbsolutePath() + " -> " + dst.getAbsolutePath(), e);
+            return false;
+        }
+        if (tmp.length() != src.length()) {
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
+            Log.e(TAG, "Copy length mismatch for " + dst.getName());
+            return false;
+        }
+        if (dst.exists() && !dst.delete()) {
+            Log.w(TAG, "Could not remove existing destination before rename: " + dst.getAbsolutePath());
+        }
+        if (!tmp.renameTo(dst)) {
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
+            Log.e(TAG, "Failed renaming " + tmp.getAbsolutePath() + " -> " + dst.getAbsolutePath());
+            return false;
+        }
+        return true;
+    }
+
+    private static void migrateLegacyCardIfNeeded(File internalDir, File targetDir) {
+        if (internalDir.equals(targetDir)) {
+            return;
+        }
+        File targetCard = new File(targetDir, "card.img");
+        File legacyCard = new File(internalDir, "card.img");
+        if (targetCard.exists() || !legacyCard.isFile()) {
+            return;
+        }
+        Log.i(TAG, "Migrating card.img from " + internalDir + " to " + targetDir);
+        if (!copyFileAtomic(legacyCard, targetCard) || targetCard.length() != legacyCard.length()) {
+            return;
+        }
+        String[] extras = { "card.img.settings.nor", "card.img.bak" };
+        for (String name : extras) {
+            File src = new File(internalDir, name);
+            File dst = new File(targetDir, name);
+            if (src.isFile() && !dst.exists()) {
+                copyFileAtomic(src, dst);
+            }
+        }
+        File migrated = new File(internalDir, "card.img.migrated");
+        if (migrated.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            migrated.delete();
+        }
+        if (!legacyCard.renameTo(migrated)) {
+            Log.w(TAG, "Could not mark legacy card.img as migrated");
+        }
+        String[] stale = {
+            "card.img.session",
+            "card.img.session.0",
+            "card.img.session.1",
+            "card.img.stamp"
+        };
+        for (String name : stale) {
+            File f = new File(internalDir, name);
+            if (f.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+            }
+        }
+        Log.i(TAG, "Migration complete: " + targetCard.length() + " bytes");
+    }
+
+    private static void invalidateStaleSessionIfCardReplaced(File dataDir) {
+        File card = new File(dataDir, "card.img");
+        File stamp = new File(dataDir, "card.img.stamp");
+        if (!card.isFile() || !stamp.isFile()) {
+            return;
+        }
+        String recorded;
+        try (BufferedReader reader = new BufferedReader(new FileReader(stamp))) {
+            recorded = reader.readLine();
+        } catch (IOException e) {
+            Log.w(TAG, "Could not read card.img.stamp", e);
+            return;
+        }
+        if (recorded == null) {
+            return;
+        }
+        String current = card.length() + " " + (card.lastModified() / 1000L);
+        if (!current.equals(recorded.trim())) {
+            Log.i(TAG, "card.img changed externally (" + recorded.trim() + " -> " + current + "); clearing stale session");
+            clearSessionFiles(dataDir);
+        }
     }
 
     private void activateFirmware(String path) {
