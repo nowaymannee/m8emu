@@ -8,7 +8,7 @@
 #if defined(M8_AOT_NATIVE_FP) && defined(M8_AOT_FAST_MEMORY) && !defined(M8_AOT_DIAGNOSTIC) && !defined(M8_AOT_GUEST_COUNT)
 #if defined(__GNUC__) || defined(__clang__)
 #define M8_FILTER_UNLIKELY(x) __builtin_expect(!!(x),0)
-#define M8_FILTER_COLD __attribute__((cold,noinline))
+#define M8_FILTER_COLD __attribute__((cold,noinline,unused))
 #else
 #define M8_FILTER_UNLIKELY(x) (x)
 #define M8_FILTER_COLD

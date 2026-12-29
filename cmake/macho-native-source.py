@@ -11,7 +11,7 @@ import re
 PATTERN = re.compile(r'section\("\.text\.m8native\.(entry|hot|cold)"\)')
 
 def convert(source):
-    result = PATTERN.sub(lambda m: 'section("__TEXT,__m8_' + m[1] + '")', source)
+    result = PATTERN.sub(lambda m: 'section("__TEXT,__m8_' + m[1] + ',regular,pure_instructions")', source)
     if '.text.m8native.' in result:
         raise ValueError("Unknown native ELF section remains")
     return result

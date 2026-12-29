@@ -1,0 +1,50 @@
+add_executable(test_fat
+    test_fat.c
+    ${CMAKE_SOURCE_DIR}/core/storage/fat.c
+)
+target_include_directories(test_fat PRIVATE ${CMAKE_SOURCE_DIR}/core/storage)
+set_target_properties(test_fat PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+if(NOT MSVC)
+    target_compile_options(test_fat PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+endif()
+add_test(NAME fat_unit COMMAND test_fat)
+set_tests_properties(fat_unit PROPERTIES TIMEOUT 30)
+
+add_executable(test_queue
+    test_queue.c
+    ${CMAKE_SOURCE_DIR}/hosts/sdl/common/queue.c
+)
+target_include_directories(test_queue PRIVATE ${CMAKE_SOURCE_DIR}/hosts/sdl/common)
+set_target_properties(test_queue PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+if(NOT MSVC)
+    target_compile_options(test_queue PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+endif()
+add_test(NAME queue_unit COMMAND test_queue)
+set_tests_properties(queue_unit PROPERTIES TIMEOUT 30)
+
+if(TARGET SDL3::SDL3)
+    add_executable(test_audio
+        test_audio.c
+        ${CMAKE_SOURCE_DIR}/hosts/sdl/common/audio.c
+        ${CMAKE_SOURCE_DIR}/hosts/sdl/common/audio_clock_sdl.c
+    )
+    target_include_directories(test_audio PRIVATE
+        ${CMAKE_SOURCE_DIR}/hosts/sdl/common
+        ${CMAKE_SOURCE_DIR}/core/platform
+    )
+    target_link_libraries(test_audio PRIVATE SDL3::SDL3)
+    set_target_properties(test_audio PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+    if(NOT MSVC)
+        target_compile_options(test_audio PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+    endif()
+    add_test(NAME audio_unit COMMAND test_audio)
+    set_tests_properties(audio_unit PROPERTIES TIMEOUT 30)
+endif()
+
+if(TARGET m8emu)
+    add_test(NAME smoke_headless_demo
+        COMMAND $<TARGET_FILE:m8emu> --headless --demo simple --consumer simulated --play --queue-ms 100 --seconds 1
+        WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+    )
+    set_tests_properties(smoke_headless_demo PROPERTIES TIMEOUT 60)
+endif()

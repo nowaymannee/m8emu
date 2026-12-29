@@ -74,7 +74,7 @@ static inline void m8_fp_native_leave(m8_fp_env env) {
  * compiler can remove an overwritten host operation, and x86 FMA suppresses
  * 0*infinity invalid when the addend is a quiet NaN. */
 #if defined(__GNUC__) || defined(__clang__)
-__attribute__((cold, noinline))
+__attribute__((cold, noinline, unused))
 #endif
 static uint32_t m8_fp_native_nan32(m8_cpu *cpu, int op,
                                   uint32_t a, uint32_t b, uint32_t d) {
@@ -105,7 +105,7 @@ static uint32_t m8_fp_native_nan32(m8_cpu *cpu, int op,
 /* MAXNM/MINNM need explicit NaN and signed-zero rules. Keep rare values
  * outside the common finite-normal comparison, without saving fenv. */
 #if defined(__GNUC__) || defined(__clang__)
-#define M8_FP_NATIVE_COLD __attribute__((cold, noinline))
+#define M8_FP_NATIVE_COLD __attribute__((cold, noinline, unused))
 #else
 #define M8_FP_NATIVE_COLD
 #endif
@@ -166,7 +166,7 @@ M8_FP_NATIVE_INLINE uint32_t m8_fp_native32(m8_cpu *cpu, int op,
 #endif
 }
 #if defined(__GNUC__) || defined(__clang__)
-__attribute__((cold, noinline))
+__attribute__((cold, noinline, unused))
 #endif
 static uint64_t m8_fp_native_nan64(m8_cpu *cpu, int op,
                                   uint64_t a, uint64_t b, uint64_t d) {

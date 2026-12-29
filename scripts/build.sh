@@ -57,5 +57,8 @@ if [[ $target == linux-arm64 && $(uname -s) == Linux && $(uname -m) =~ ^(aarch64
 fi
 [[ -z ${M8_FIRMWARE:-} ]] || configure+=("-DM8_FIRMWARE=$M8_FIRMWARE")
 cd -- "$root"
-cmake "${configure[@]}" "$@" "-DM8_PGO_JOBS=$jobs" "-DM8_PGO_TRAIN_JOBS=$jobs"
+if [[ -f "$root/cmake/M8BuildPGO.cmake" ]]; then
+  configure+=("-DM8_PGO_JOBS=$jobs" "-DM8_PGO_TRAIN_JOBS=$jobs")
+fi
+cmake "${configure[@]}" "$@"
 cmake --build "$build" --parallel "$jobs"

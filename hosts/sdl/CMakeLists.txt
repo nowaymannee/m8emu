@@ -483,7 +483,7 @@ if(M8_PORTABLE_BUNDLE AND TARGET m8emu)
     endforeach()
 endif()
 
-if(BUILD_TESTING)
+if(BUILD_TESTING AND EXISTS "${M8_HOST_TEST_DIR}/test_session_store.c")
   add_executable(test_session_store ${M8_HOST_TEST_DIR}/test_session_store.c ${PLATFORM}/card_platform_posix.c)
   target_include_directories(test_session_store PRIVATE ${PLATFORM})
   target_compile_options(test_session_store PRIVATE -Wall -Wextra -Werror)
@@ -498,7 +498,7 @@ if(BUILD_TESTING)
   endif()
 endif()
 
-if(BUILD_TESTING AND NOT M8_LAB_UNICORN)
+if(BUILD_TESTING AND NOT M8_LAB_UNICORN AND EXISTS "${M8_HOST_TEST_DIR}/test_checkpoint.c")
   add_executable(test_checkpoint ${M8_HOST_TEST_DIR}/test_checkpoint.c
     ${COMMON}/checkpoint.c ${COMMON}/session.c ${COMMON}/demo.c ${COMMON}/audio.c
     ${COMMON}/audio_clock_sdl.c ${M8_ROOT}/hosts/common/display.c ${M8C}/fonts/fonts.c
@@ -508,7 +508,7 @@ if(BUILD_TESTING AND NOT M8_LAB_UNICORN)
   target_compile_options(test_checkpoint PRIVATE -Wall -Wextra -Werror)
 endif()
 
-if(BUILD_TESTING)
+if(BUILD_TESTING AND EXISTS "${M8_HOST_TEST_DIR}/test_demo_card.c")
   add_executable(test_demo_card ${M8_HOST_TEST_DIR}/test_demo_card.c demo_card.c ${STORAGE}/fat.c)
   target_include_directories(test_demo_card PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_compile_options(test_demo_card PRIVATE $<$<NOT:$<C_COMPILER_ID:MSVC>>:-UNDEBUG>)

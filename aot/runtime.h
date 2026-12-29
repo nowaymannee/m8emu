@@ -6,7 +6,7 @@
 #include <fenv.h>
 #if defined(__GNUC__) || defined(__clang__)
 #define M8_MEM_INLINE static inline __attribute__((always_inline))
-#define M8_MEM_COLD static __attribute__((cold,noinline))
+#define M8_MEM_COLD static __attribute__((cold,noinline,unused))
 #else
 #define M8_MEM_INLINE static inline
 #define M8_MEM_COLD static
