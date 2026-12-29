@@ -180,6 +180,12 @@ size_t m8rt_read_pcm_timed(m8rt *rt, void *out, size_t n, m8rt_audio_position *p
 size_t m8rt_read_local_pcm(m8rt *rt, void *out, size_t n, m8rt_audio_position *position);
 /* Opt in before execution. The original USB stream remains available. */
 int m8rt_set_audio_tap(m8rt *rt, int local);
+/* Activate firmware-agnostic pure Thumb-2 interpreter execution (no AOT). */
+int m8rt_set_interpreter_mode(m8rt *rt);
+/* Returns 1 if the loaded firmware profile supports the zero-jitter local audio tap. */
+int m8rt_local_tap_supported(const m8rt *rt);
+/* Short identifier for the detected firmware profile (e.g. "6.5.2C", "generic-rt1062"). */
+const char *m8rt_firmware_profile_id(const m8rt *rt);
 /* Absolute frame limit for the selected tap, plus an optional host slice. */
 int m8rt_run_audio_frames(m8rt *rt, uint64_t frames, uint32_t wall_us);
 /* M8RT_GUEST_COUNT=1 before creation enables instruction callbacks for exact

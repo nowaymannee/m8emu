@@ -204,7 +204,8 @@ static int require(m8_demo *d, const char *text) {
 static int slice(m8_demo *d, unsigned frames) {
     if (d->error[0]) return -1;
     if (SDL_GetTicksNS() >= d->deadline) return fail(d, "Demo setup exceeded 120 seconds");
-    uint64_t target = m8rt_get(d->rt, M8RT_LOCAL_PCM_BYTES) / 4 + frames;
+    unsigned pcm_field = m8rt_local_tap_supported(d->rt) ? M8RT_LOCAL_PCM_BYTES : 4u;
+    uint64_t target = m8rt_get(d->rt, pcm_field) / 4 + frames;
     int result = m8rt_run_audio_frames(d->rt, target, d->fixed_slices?0:25000);
     if (result < 0) return fail(d, "Guest execution failed: %s", m8rt_error(d->rt));
     if (result > 0) return fail(d, "Guest execution stopped during demo setup");

@@ -13,8 +13,10 @@ int m8_session_pump(void *context) {
     unsigned char bytes[4096];
     size_t n;
     /* Publish ready audio before display parsing, including full redraws. */
+    int use_local = m8rt_local_tap_supported(s->rt);
     m8rt_audio_position position;
-    while ((n = m8rt_read_local_pcm(s->rt, bytes, sizeof bytes, &position))) {
+    while ((n = use_local ? m8rt_read_local_pcm(s->rt, bytes, sizeof bytes, &position)
+                          : m8rt_read_pcm_timed(s->rt, bytes, sizeof bytes, &position))) {
         m8_checkpoint_pcm(s,bytes,n);
         if (s->delivering) {
             if (s->observe) s->observe(s->observe_context, bytes, n, &position);
@@ -26,8 +28,10 @@ int m8_session_pump(void *context) {
     /* This host does not expose the optional IRQ trace. Keep observation
      * bounded during long playback without changing pending interrupts. */
     uint32_t irqs[256];while(m8rt_read_irqs(s->rt,irqs,256)){}
-    /* Keep the exact USB source active and bounded, but use the local tap. */
-    while (m8rt_read_pcm(s->rt, bytes, sizeof bytes)) {}
+    /* Keep the exact USB source active and bounded when using the local tap. */
+    if (use_local) {
+        while (m8rt_read_pcm(s->rt, bytes, sizeof bytes)) {}
+    }
     if (s->audio_input) {
         size_t got = m8live_input_read(s->audio_input, bytes, sizeof bytes / 4);
         if (got) (void)m8rt_queue_audio_input(s->rt, bytes, got * 4);
@@ -61,7 +65,8 @@ int m8_session_fill(m8_session *s,m8_session_fill_mode prefill) {
         if (s->input && s->input(s->transport) < 0) return fail(s, "Input queue failed");
         uint64_t queued = m8live_get(s->audio, 0);
         if (queued >= s->high) return 0;
-        uint64_t before = m8rt_get(s->rt, M8RT_LOCAL_PCM_BYTES) / 4;
+        unsigned pcm_field = m8rt_local_tap_supported(s->rt) ? M8RT_LOCAL_PCM_BYTES : 4u;
+        uint64_t before = m8rt_get(s->rt, pcm_field) / 4;
         uint64_t begin = SDL_GetTicksNS();
         uint64_t frames=s->high-queued;
         if(prefill==M8_SESSION_PREPARE&&frames>256)frames=256;
@@ -74,7 +79,7 @@ int m8_session_fill(m8_session *s,m8_session_fill_mode prefill) {
             s->service_seconds += (end - begin) / 1e9;
             ++s->service_calls;
         }
-        uint64_t after = m8rt_get(s->rt, M8RT_LOCAL_PCM_BYTES) / 4;
+        uint64_t after = m8rt_get(s->rt, pcm_field) / 4;
         if (after > s->last_frames) { s->last_frames = after; s->progress = end; }
         if (end - s->progress > UINT64_C(5000000000))
             return fail(s, "Guest produced no audio for five seconds");
@@ -120,8 +125,9 @@ int m8_session_start(m8_session *s, uint32_t capacity, uint32_t slice_us, int si
     free(s->initial_pcm);s->initial_pcm=NULL;s->initial_pcm_size=0;
     if (s->onset_threshold) m8live_mark_onset(s->audio, s->onset_threshold);
     s->delivering = 1; s->progress = SDL_GetTicksNS();
-    s->output_origin = m8rt_get(s->rt, M8RT_LOCAL_PCM_BYTES) / 4-retained_frames;
-    s->last_frames=m8rt_get(s->rt,M8RT_LOCAL_PCM_BYTES)/4;
+    unsigned pcm_field = m8rt_local_tap_supported(s->rt) ? M8RT_LOCAL_PCM_BYTES : 4u;
+    s->output_origin = m8rt_get(s->rt, pcm_field) / 4-retained_frames;
+    s->last_frames=m8rt_get(s->rt,pcm_field)/4;
     if (!s->resume_paused && m8_session_fill(s, 1) < 0) return -1;
     s->produced_base = s->last_frames;
     s->started = SDL_GetTicksNS();

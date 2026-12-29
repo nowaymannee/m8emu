@@ -41,13 +41,34 @@ if(TARGET SDL3::SDL3)
     set_tests_properties(audio_unit PROPERTIES TIMEOUT 30)
 endif()
 
-if(TARGET m8emu)
+if(TARGET m8emu AND NOT M8_RUNTIME_ONLY)
     add_test(NAME smoke_headless_demo
         COMMAND $<TARGET_FILE:m8emu> --headless --demo simple --consumer simulated --play --queue-ms 100 --seconds 1
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
     )
     set_tests_properties(smoke_headless_demo PROPERTIES TIMEOUT 60)
 endif()
+
+add_executable(test_firmware_profile
+    test_firmware_profile.c
+    ${CMAKE_SOURCE_DIR}/core/machine/firmware_profile.c
+)
+target_include_directories(test_firmware_profile PRIVATE
+    ${CMAKE_SOURCE_DIR}/core/machine
+    ${CMAKE_SOURCE_DIR}/core/include
+    ${CMAKE_SOURCE_DIR}/core/include/m8emu
+    ${CMAKE_SOURCE_DIR}/core/engine
+    ${CMAKE_SOURCE_DIR}/core/storage
+    ${CMAKE_SOURCE_DIR}/core/platform
+    ${CMAKE_SOURCE_DIR}/aot
+)
+target_compile_definitions(test_firmware_profile PRIVATE M8RT_PURE_NATIVE=1 M8RT_NATIVE_ENGINE=1)
+set_target_properties(test_firmware_profile PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+if(NOT MSVC)
+    target_compile_options(test_firmware_profile PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+endif()
+add_test(NAME firmware_profile_unit COMMAND test_firmware_profile)
+set_tests_properties(firmware_profile_unit PROPERTIES TIMEOUT 30)
 
 if(UNIX)
     add_executable(test_card_platform

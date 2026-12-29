@@ -32,12 +32,6 @@ extern const uint64_t *uc_m8_memory_generation(uc_engine *)
 #endif
 
 #define USB_BASE 0x402e0000u
-#define MAIN_PC 0x6005118cu
-#define RESUME_PC 0x6005118eu
-#define WAIT_PC 0x60005b98u
-#define DELAY_PC 0x3205au
-#define SAMPLING_POLL_PC 0x6003b6b0u
-#define SCC_ADDR 0x2003a1ccu
 
 /* A cold deadline poll must not give every stop check a timespec frame. */
 __attribute__((noinline))
@@ -301,7 +295,7 @@ bool m8rt_take_irq(m8rt *rt,unsigned exc) {
     uint8_t event[4]; m8rt_st32(event,exc); m8rt_queue_append(&rt->irqs,event,4);
     if(rt->in_emu) m8rt_engine_stop(rt);
 #ifdef M8RT_NATIVE_ENGINE
-    if(rt->native.active && rt->native.boot && rt->aot_active) {
+    if(rt->native.active && (rt->native.boot || rt->native.interpreting) && rt->aot_active) {
         /* The device callback keeps running after software exception entry.
          * Generated code must not retire its access or overwrite this CPU. */
         rt->native.boot_irq_cpu=rt->native.cpu;
@@ -328,7 +322,7 @@ void m8rt_pend(m8rt *rt,unsigned irq) {
     m8rt_nvic_pending(rt,irq>>5,rt->nvic_ispr[irq>>5]|(1u<<(irq&31))); rt->nvic_pend_seq[irq]++;
     if(irq==110) {
 #ifdef M8RT_NATIVE_ENGINE
-        if(rt->native.active && rt->native.boot) sdhc_take(rt);
+        if(rt->native.active && (rt->native.boot || rt->native.interpreting)) sdhc_take(rt);
         else
 #endif
         if(rt->aot_active) rt->aot_sdhc_pending=true; else sdhc_take(rt);
@@ -516,8 +510,8 @@ static void main_hook(uc_engine *uc,uint64_t address,uint32_t size,void *user) {
     if(m8rt_native_live_entry(rt,(uint32_t)address)) return;
 #endif
     uint64_t start=m8rt_callback_start(false);
-    if(address==RESUME_PC) rt->entry_pending=false;
-    else if(address==MAIN_PC && !rt->entry_pending) {
+    if(address==rt->profile.resume_pc) rt->entry_pending=false;
+    else if(address==rt->profile.main_pc && !rt->entry_pending) {
         rt->entry_pending=true; rt->main_iters++;
         if(rt->audit) m8rt_audit_main(rt);
         if(rt->main_iters-rt->boot_main_start>=1000) m8rt_usb_set_boot(rt);
@@ -546,13 +540,13 @@ static void wait_hook(uc_engine *uc,uint64_t address,uint32_t size,void *user) {
 static void sampling_hook(uc_engine *uc,uint64_t address,uint32_t size,void *user) {
     (void)uc;
     (void)size; m8rt *rt=user;
-    if(address==SAMPLING_POLL_PC+4) { rt->sampling_pending=false; return; }
+    if(address==rt->profile.sampling_poll_pc+4) { rt->sampling_pending=false; return; }
     if(!m8rt_usb_audio_input_enabled(rt)) return;
     uint64_t start=m8rt_callback_start(false);
-    uint32_t opcode=m8rt_le32(rt->memory.flash.host+SAMPLING_POLL_PC-0x60000000u);
-    if(opcode!=0x303df894u) { m8rt_fail(rt,"sampling poll opcode=%08x expected=303df894 pc=%08x",opcode,SAMPLING_POLL_PC);return; }
-    opcode=m8rt_le32(rt->memory.flash.host+SAMPLING_POLL_PC+4-0x60000000u);
-    if(opcode!=0x3a90ee0cu) { m8rt_fail(rt,"sampling resume opcode=%08x expected=3a90ee0c pc=%08x",opcode,SAMPLING_POLL_PC+4);return; }
+    uint32_t opcode=m8rt_le32(rt->memory.flash.host+rt->profile.sampling_poll_pc-0x60000000u);
+    if(opcode!=0x303df894u) { m8rt_fail(rt,"sampling poll opcode=%08x expected=303df894 pc=%08x",opcode,rt->profile.sampling_poll_pc);return; }
+    opcode=m8rt_le32(rt->memory.flash.host+rt->profile.sampling_poll_pc+4-0x60000000u);
+    if(opcode!=0x3a90ee0cu) { m8rt_fail(rt,"sampling resume opcode=%08x expected=3a90ee0c pc=%08x",opcode,rt->profile.sampling_poll_pc+4);return; }
     /* The original synchronous USB recording loop never returns to MAIN_PC
      * and has no delay call. Service the existing WAIT quantum at its outer
      * poll, after the prior iteration restored IRQ70. Never charge a re-entry
@@ -571,7 +565,8 @@ static void delay_hook(uc_engine *uc,uint64_t address,uint32_t size,void *user) 
     (void)address;(void)size; m8rt *rt=user; uint64_t start=m8rt_callback_start(false);
     pump(rt,6000);
     if(rt->watchdog.reset_pending) return;
-    deliver_watchdog(rt); deliver_systick(rt); deliver_usb(rt); m8rt_write32(rt,SCC_ADDR,rt->cyccnt);
+    deliver_watchdog(rt); deliver_systick(rt); deliver_usb(rt);
+    if(rt->profile.scc_addr) m8rt_write32(rt,rt->profile.scc_addr,rt->cyccnt);
     if(should_stop(rt)) m8rt_engine_stop(rt);
     m8rt_callback_finish(rt,start,false);
 }
@@ -889,16 +884,36 @@ void m8rt_native_device_bus(m8rt *rt,bool direct) {
     rt->memory.read=direct?native_device_read:slow_read;
     rt->memory.write=direct?native_device_write:slow_write;
 }
+void m8rt_native_generic_tick(m8rt *rt) {
+    uint64_t start=m8rt_callback_start(false);
+    rt->main_iters++;
+    rt->generic_ticks++;
+    if(rt->cdc_total>0 || rt->generic_ticks>=2000u) m8rt_usb_set_boot(rt);
+    pump(rt,12000u);
+    if(rt->watchdog.reset_pending) return;
+    deliver_watchdog(rt); deliver_systick(rt);
+    if(rt->audio_pending && take_exc(rt,(unsigned)(rt->audio_ch>=0?rt->audio_ch:0)+16)) rt->audio_pending=false;
+    if((rt->nvic_ispr[2]&(1u<<6)) && m8rt_irq_enabled(rt,70)) take_exc(rt,86);
+    deliver_usb(rt); maybe_r(rt);
+    if((rt->stop_iters && rt->main_iters>=rt->stop_iters) ||
+       (rt->stop_frames && limit_frames(rt)>=rt->stop_frames) ||
+       should_stop(rt) || (rt->yield_boot && m8rt_usb_boot(rt))) m8rt_engine_stop(rt);
+    m8rt_callback_finish(rt,start,false);
+}
 void m8rt_native_boundary(m8rt *rt,uint32_t pc) {
-    if(rt->native_live.enabled && pc>=SAMPLING_POLL_PC && pc<=SAMPLING_POLL_PC+4 &&
+    const m8_firmware_profile *p=&rt->profile;
+    if(rt->native_live.enabled && p->sampling_poll_pc &&
+       pc>=p->sampling_poll_pc && pc<=p->sampling_poll_pc+4 &&
        m8rt_usb_audio_input_enabled(rt)) {
         m8rt_native_live_leave(rt,M8RT_NATIVE_LEAVE_RECORDING,pc);return;
     }
-    if(pc>=MAIN_PC && pc<=MAIN_PC+6) main_hook(NULL,pc,0,rt);
-    else if(pc>=WAIT_PC && pc<=WAIT_PC+20) wait_hook(NULL,pc,0,rt);
-    else if(pc>=DELAY_PC && pc<=DELAY_PC+2) delay_hook(NULL,pc,0,rt);
-    else if(pc>=SAMPLING_POLL_PC && pc<=SAMPLING_POLL_PC+4) sampling_hook(NULL,pc,0,rt);
-    if(rt->local_enabled && (pc==0x33f9cu || pc==0x33fdau || pc==0x21828u)) m8rt_native_audio_boundary(rt,pc);
+    if(p->main_pc && pc>=p->main_pc && pc<=p->main_pc+6) main_hook(NULL,pc,0,rt);
+    else if(p->wait_pc && pc>=p->wait_pc && pc<=p->wait_pc+20) wait_hook(NULL,pc,0,rt);
+    else if(p->delay_pc && pc>=p->delay_pc && pc<=p->delay_pc+2) delay_hook(NULL,pc,0,rt);
+    else if(p->sampling_poll_pc && pc>=p->sampling_poll_pc && pc<=p->sampling_poll_pc+4) sampling_hook(NULL,pc,0,rt);
+    if(rt->local_enabled && p->local_tap_supported &&
+       (pc==p->audio_producer_entry || pc==p->audio_producer_head || pc==p->audio_producer_return))
+        m8rt_native_audio_boundary(rt,pc);
 }
 void m8rt_native_completed(m8rt *rt) {
     if(rt->aot_sdhc_pending) {rt->aot_sdhc_pending=false;if(!rt->fatal) sdhc_take(rt);}
@@ -970,11 +985,13 @@ int m8rt_native_event_enter(m8rt *rt,uint32_t pc) {
         rt->native.event_stats.exception_returns++;
         return m8rt_native_event_slice(rt);
     }
-    if(pc>=MAIN_PC && pc<=MAIN_PC+6) rt->native.event_stats.main_hooks++;
-    else if(pc>=WAIT_PC && pc<=WAIT_PC+20) rt->native.event_stats.wait_hooks++;
-    else if(pc>=DELAY_PC && pc<=DELAY_PC+2) rt->native.event_stats.delay_hooks++;
-    else if(pc>=SAMPLING_POLL_PC && pc<=SAMPLING_POLL_PC+4) rt->native.event_stats.sampling_hooks++;
-    if(rt->local_enabled && (pc==0x33f9cu || pc==0x33fdau || pc==0x21828u))
+    const m8_firmware_profile *p=&rt->profile;
+    if(p->main_pc && pc>=p->main_pc && pc<=p->main_pc+6) rt->native.event_stats.main_hooks++;
+    else if(p->wait_pc && pc>=p->wait_pc && pc<=p->wait_pc+20) rt->native.event_stats.wait_hooks++;
+    else if(p->delay_pc && pc>=p->delay_pc && pc<=p->delay_pc+2) rt->native.event_stats.delay_hooks++;
+    else if(p->sampling_poll_pc && pc>=p->sampling_poll_pc && pc<=p->sampling_poll_pc+4) rt->native.event_stats.sampling_hooks++;
+    if(rt->local_enabled && p->local_tap_supported &&
+       (pc==p->audio_producer_entry || pc==p->audio_producer_head || pc==p->audio_producer_return))
         rt->native.event_stats.audio_hooks++;
     m8rt_native_boundary(rt,pc);
     if(rt->fatal) return M8_NATIVE_EVENT_FAULT;
@@ -1193,6 +1210,7 @@ m8rt *m8rt_create_aot(const char *firmware,const char *image,const m8rt_options 
     rt->memory.ctx=rt;rt->memory.read=slow_read;rt->memory.write=slow_write;
     if(load_firmware(rt,firmware)) { m8rt_fail(rt,"firmware load failed: %s",firmware); return rt; }
     m8rt_session_firmware_identity(rt);
+    m8_firmware_profile_detect(rt);
     if(m8rt_mmio_init(rt) || m8rt_nor_init(rt) || m8rt_usb_init(rt) || m8rt_sd_init(rt,image)) { if(!rt->fatal) m8rt_fail(rt,"device initialization failed");return rt; }
     if(image) {
         char *path=malloc(strlen(image)+sizeof(".settings.nor"));
@@ -1205,10 +1223,10 @@ m8rt *m8rt_create_aot(const char *firmware,const char *image,const m8rt_options 
     uint32_t bases[]={0x40000000,0x42000000,0xe000e000}, sizes[]={0x400000,0x10000,0x1000};
     for(unsigned i=0;i<3;i++) { regions[i]=(mmio_region){rt,bases[i]}; err=uc_mmio_map(rt->uc,bases[i],sizes[i],mapped_read,&regions[i],mapped_write,&regions[i]); if(err) { m8rt_fail(rt,"MMIO map: %s",uc_strerror(err));return rt; } }
     uc_hook h;
-    uc_hook_add(rt->uc,&h,UC_HOOK_CODE,main_hook,rt,MAIN_PC,MAIN_PC+6);
-    uc_hook_add(rt->uc,&h,UC_HOOK_CODE,wait_hook,rt,WAIT_PC,WAIT_PC+20);
-    uc_hook_add(rt->uc,&h,UC_HOOK_CODE,delay_hook,rt,DELAY_PC,DELAY_PC+2);
-    uc_hook_add(rt->uc,&h,UC_HOOK_CODE,sampling_hook,rt,SAMPLING_POLL_PC,SAMPLING_POLL_PC+4);
+    if(rt->profile.main_pc) uc_hook_add(rt->uc,&h,UC_HOOK_CODE,main_hook,rt,rt->profile.main_pc,rt->profile.main_pc+6);
+    if(rt->profile.wait_pc) uc_hook_add(rt->uc,&h,UC_HOOK_CODE,wait_hook,rt,rt->profile.wait_pc,rt->profile.wait_pc+20);
+    if(rt->profile.delay_pc) uc_hook_add(rt->uc,&h,UC_HOOK_CODE,delay_hook,rt,rt->profile.delay_pc,rt->profile.delay_pc+2);
+    if(rt->profile.sampling_poll_pc) uc_hook_add(rt->uc,&h,UC_HOOK_CODE,sampling_hook,rt,rt->profile.sampling_poll_pc,rt->profile.sampling_poll_pc+4);
     uc_hook_add(rt->uc,&h,UC_HOOK_INTR,intr_hook,rt,1,0);
     uc_hook_add(rt->uc,&h,UC_HOOK_MEM_UNMAPPED,unmapped_hook,rt,1,0);
     if(rt->options.profile_blocks) { rt->block_cap=65536;rt->blocks=calloc(rt->block_cap,sizeof(*rt->blocks));if(!rt->blocks) m8rt_fail(rt,"profile allocation failed");else uc_hook_add(rt->uc,&h,UC_HOOK_BLOCK,block_hook,rt,1,0); }
@@ -1302,6 +1320,9 @@ int m8rt_run(m8rt *rt,uint64_t until_iters,uint64_t until_frames,uint32_t wall_u
     if(!rt || rt->fatal || rt->in_emu || !direct_memory_valid(rt)) return -1;
 #ifdef M8RT_PURE_NATIVE
     if(!rt->native.active) {
+#ifdef M8RT_RUNTIME_ONLY
+        if(m8rt_set_interpreter_mode(rt)) return -1;
+#else
         extern int m8_native_cold_entry(m8_cpu *,m8_mem *,m8_native_arch *);
         extern int m8_native_boot_verify_memory(m8_mem *,uint32_t *);
         m8_aot_fn (*lookup)(uint32_t)=rt->aot_lookup;
@@ -1310,6 +1331,7 @@ int m8rt_run(m8rt *rt,uint64_t until_iters,uint64_t until_frames,uint32_t wall_u
         if(m8rt_set_aot(rt,NULL,NULL) ||
            m8rt_set_native_boot(rt,m8_native_cold_entry,m8_native_boot_verify_memory) ||
            m8rt_set_aot(rt,lookup,entries) || m8rt_set_aot_services(rt,services)) return -1;
+#endif
     }
 #endif
     if(!rt->started) { rt->started=true;if(rt->options.host_handshake) m8rt_usb_queue(rt,"E",1); }

@@ -4,6 +4,7 @@
 #include <m8emu/m8rt.h>
 #include "storage.h"
 #include "native-live.h"
+#include "firmware_profile.h"
 #ifdef M8RT_PURE_NATIVE
 #include "cpu-backend.h"
 #else
@@ -111,6 +112,8 @@ struct m8rt {
     } native_boot_app;
 #endif
     uint8_t firmware_sha256[32], immutable_sha256[32];
+    m8_firmware_profile profile;
+    uint64_t generic_tick_steps, generic_ticks;
     bool session_immutable_changed;
     uint64_t session_nor_revision;
     m8_mem memory;
@@ -367,4 +370,5 @@ M8RT_LOCAL void m8rt_sd_write(m8rt *rt,uint32_t addr,uint32_t value);
 int m8rt_sd_flush(m8rt *rt);
 int m8rt_sd_abort_read(m8rt *rt);
 bool m8rt_sd_active(m8rt *rt);
+void m8rt_native_generic_tick(m8rt *rt);
 #endif

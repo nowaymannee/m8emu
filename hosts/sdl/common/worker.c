@@ -67,6 +67,9 @@ static int display(void *context, const void *bytes, size_t n) {
     }
     return 0;
 }
+static unsigned pcm_field(const m8rt *rt) {
+    return m8rt_local_tap_supported(rt) ? M8RT_LOCAL_PCM_BYTES : 4u;
+}
 static int input(void *context) {
     m8_worker *w = context;
     if (atomic_load_explicit(&w->reset, memory_order_acquire) == 2) {
@@ -91,7 +94,7 @@ static int input(void *context) {
         if(c.size>=2&&(c.data[0]=='C'||c.data[0]=='K')) {
             int release=c.data[0]=='C'?w->held&&!c.data[1]:w->note&&c.data[1]==255;
             if(c.data[0]=='C')w->held=c.data[1];else w->note=c.data[1]!=255;
-            if(release)w->release_frame=m8rt_get(w->s->rt,M8RT_LOCAL_PCM_BYTES)/4+3528;
+            if(release)w->release_frame=m8rt_get(w->s->rt,pcm_field(w->s->rt))/4+3528;
         }
         if(c.size)m8_checkpoint_input(w->s,SDL_GetTicksNS());
         ++w->inputs;
@@ -125,7 +128,7 @@ static void publish(m8_worker *w, int final) {
     p->failed = atomic_load_explicit(&w->failed, memory_order_relaxed);
     p->done = final;
     if (final && p->ready) p->end_ns = w->audio_end?w->audio_end:SDL_GetTicksNS();
-    p->frames = m8rt_get(s->rt, M8RT_LOCAL_PCM_BYTES) / 4;
+    p->frames = m8rt_get(s->rt, pcm_field(s->rt)) / 4;
     p->consumer_started = s->consumer_started; p->consumer_base = s->consumer_base;
     p->cycles = m8rt_get(s->rt, M8RT_GUEST_CYCLES);
     p->main_iters = m8rt_get(s->rt, M8RT_MAIN_ITERS);
@@ -221,7 +224,7 @@ static void execute_operation(m8_worker *w) {
     m8_session *s=w->s;m8_worker_reply *reply=&op->reply;
     if(reply->operation==M8_WORKER_PAUSE) {
         if(!s->explorer_paused&&!(s->checkpoint&&s->checkpoint->paused)&&
-           (m8rt_get(s->rt,M8RT_HOST_QUEUED_BYTES)||m8rt_get(s->rt,M8RT_LOCAL_PCM_BYTES)/4<w->release_frame))return;
+           (m8rt_get(s->rt,M8RT_HOST_QUEUED_BYTES)||m8rt_get(s->rt,pcm_field(s->rt))/4<w->release_frame))return;
         reply->result=m8_session_pause(s,&reply->media,&reply->cause,reply->error,sizeof reply->error);
         reply->read_only=w->options.card&&m8_card_read_only(w->options.card);
     } else if(reply->operation==M8_WORKER_RESUME) {
@@ -246,7 +249,7 @@ static void execute_operation(m8_worker *w) {
     if(w->options.observe_input)fprintf(stderr,
         "session_boundary operation=%u result=%u epoch=%llu paused=%d frames=%llu cycles=%llu held=%u queued=%llu error=%s\n",
         reply->operation,reply->result,(unsigned long long)w->epoch,s->explorer_paused,
-        (unsigned long long)(m8rt_get(s->rt,M8RT_LOCAL_PCM_BYTES)/4),
+        (unsigned long long)(m8rt_get(s->rt,pcm_field(s->rt))/4),
         (unsigned long long)m8rt_get(s->rt,M8RT_GUEST_CYCLES),w->held,
         (unsigned long long)m8rt_get(s->rt,M8RT_HOST_QUEUED_BYTES),reply->error);
     atomic_store_explicit(&w->reply,op,memory_order_release);

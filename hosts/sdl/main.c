@@ -71,6 +71,15 @@ typedef struct {
 static m8rt *desktop_fresh(void *context,char *error,size_t capacity) {
     restore_context *c=context;
     const m8rt_options policy={0,1,1,0};
+#ifdef M8_RUNTIME_ONLY
+    m8rt *rt=m8rt_create_aot(c->options->firmware,m8_card_path(c->card),&policy,0);
+    if(!rt||*m8rt_error(rt)||m8rt_set_interpreter_mode(rt)||
+       m8rt_sd_set_read_only(rt,c->card?m8_card_read_only(c->card):c->options->read_only)||
+       m8rt_set_audio_tap(rt,m8rt_local_tap_supported(rt))||m8rt_set(rt,1,1)) {
+        if(!*error)snprintf(error,capacity,"Cannot prepare the new runtime: %s",m8rt_error(rt));
+        m8rt_destroy(rt);return NULL;
+    }
+#else
     m8rt *rt=m8rt_create_aot(c->options->firmware,m8_card_path(c->card),&policy,
         m8_host_aot_requirements(c->aot)|m8_host_native_requirements(c->native));
     if(!rt||*m8rt_error(rt)||m8_host_native_boot_attach(rt,c->boot,error,capacity)||
@@ -78,6 +87,7 @@ static m8rt *desktop_fresh(void *context,char *error,size_t capacity) {
         if(!*error)snprintf(error,capacity,"Cannot prepare the new runtime: %s",m8rt_error(rt));
         m8rt_destroy(rt);return NULL;
     }
+#endif
     return rt;
 }
 static m8rt *restore_fresh(void *context) {
@@ -445,7 +455,7 @@ static void latency_control(void *context, unsigned phase, uint64_t input_ns) {
     latency *l = context;
     m8_session *s = l->session;
     if (phase == 1) {
-        l->source_frame = m8rt_get(s->rt, M8RT_LOCAL_PCM_BYTES) / 4;
+        l->source_frame = m8rt_get(s->rt, m8rt_local_tap_supported(s->rt) ? M8RT_LOCAL_PCM_BYTES : 4u) / 4;
         l->input_cycles = m8rt_get(s->rt, M8RT_GUEST_CYCLES);
         l->consumed = m8live_get(s->audio, 2); l->queued = m8live_get(s->audio, 0);
         l->input_ns = input_ns;
@@ -638,8 +648,17 @@ int main(int argc, char **argv) {
     if (parsed) { if (parsed < 0) usage(); return parsed < 0 ? 2 : 0; }
     if (o.host_info) return m8_host_info(stdout);
     if (o.video_probe) return m8_host_video_probe(stdout, o.fullscreen, o.integer_scale, o.vsync);
+    if (!o.firmware || !o.firmware[0]) {
+        const char *env_fw = getenv("M8_FIRMWARE");
+        if (env_fw && env_fw[0]) o.firmware = env_fw;
+    }
     char automatic_firmware[4096];
     if (!o.firmware || !o.firmware[0]) {
+#ifdef M8_RUNTIME_ONLY
+        (void)automatic_firmware;
+        fputs("Runtime-only build requires --firmware PATH (or M8_FIRMWARE=PATH)\n", stderr);
+        return 2;
+#else
         const char *base = SDL_GetBasePath();
         int size = base ? snprintf(automatic_firmware, sizeof automatic_firmware,
                                   "%sfirmware/M8_V6_5_2C_HEADLESS.bin", base) : -1;
@@ -648,6 +667,7 @@ int main(int argc, char **argv) {
             return 2;
         }
         o.firmware = automatic_firmware;
+#endif
     }
     signal(SIGINT, request_stop);
     signal(SIGTERM, request_stop);
@@ -778,7 +798,14 @@ int main(int argc, char **argv) {
         }
     }
     m8rt_options rt_options = {0, 1, 1, 0};
-#if M8EMU_LAB_REFERENCE
+#ifdef M8_RUNTIME_ONLY
+    if (o.aot_timing) SDL_setenv_unsafe("M8RT_AOT_TIMING", "1", 1);
+    if (o.interpreter_profile) SDL_setenv_unsafe("M8RT_NATIVE_INTERPRETER_PROFILE", o.interpreter_profile, 1);
+    s.rt = m8rt_create_aot(o.firmware, card ? m8_card_path(card) : o.image, &rt_options, 0);
+    if (!s.rt || *m8rt_error(s.rt)) { snprintf(error, sizeof error, "%s", m8rt_error(s.rt)); goto close; }
+    if (m8rt_set_interpreter_mode(s.rt)) { snprintf(error, sizeof error, "Cannot enable portable interpreter mode"); goto close; }
+    printf("runtime_only=1 profile=%s local_tap=%d\n", m8rt_firmware_profile_id(s.rt), m8rt_local_tap_supported(s.rt));
+#elif M8EMU_LAB_REFERENCE
     if (M8_NATIVE_APP_DEFAULT && o.native_engine &&
         m8_host_native_default_environment(error, sizeof error)) {
         m8_host_native_report_fallback(stderr, "environment", error);
@@ -840,8 +867,8 @@ int main(int argc, char **argv) {
     if (m8rt_sd_set_read_only(s.rt, read_only)) {
         snprintf(error, sizeof error, "Cannot select card policy: read_only=%d", read_only); goto close;
     }
-    if (m8rt_set_audio_tap(s.rt, 1)) {
-        snprintf(error, sizeof error, "Cannot select audio tap: local=1"); goto close;
+    if (m8rt_set_audio_tap(s.rt, m8rt_local_tap_supported(s.rt))) {
+        snprintf(error, sizeof error, "Cannot select audio tap: local=%d", m8rt_local_tap_supported(s.rt)); goto close;
     }
     if (m8rt_set(s.rt, 1, 1)) {
         snprintf(error, sizeof error, "Cannot enable PCM capture: field=1 value=1"); goto close;

@@ -182,10 +182,8 @@ static int cpu_transfer(m8rt *rt,bool write) {
     }
     return uc_reg_read_batch(rt->uc,ids,values,(int)n);
 }
+#ifndef M8RT_PURE_NATIVE
 static int native_publish(m8rt *rt) {
-#ifdef M8RT_PURE_NATIVE
-        m8rt_fail(rt,"native reference handoff is unavailable pc=%08x",rt->native.cpu.r[15]);return -1;
-#endif
         /* The native region has returned before a code-store publication.
          * in_emu still marks that logical slice; Unicorn itself is stopped. */
         int err=export_exclusive(rt);
@@ -201,6 +199,7 @@ static int native_publish(m8rt *rt) {
         free(rt->native.lookup_cache);rt->native.lookup_cache=NULL;
         return err?-1:0;
 }
+#endif
 int m8rt_set_native_playback(m8rt *rt,m8rt_native_step_fn step,int (*verify)(m8_mem *,uint32_t *)) {
     if(!rt || rt->fatal || rt->in_emu) return -1;
     if(!step) {
@@ -361,8 +360,35 @@ void m8rt_native_invalidate_compiled_code(m8rt *rt) {
     rt->native.event_chain=NULL;rt->native.event_loop=false;
     rt->aot_lookup=NULL;m8rt_native_reset_lookup(rt);
 }
+int m8rt_set_interpreter_mode(m8rt *rt) {
+    if(!rt || rt->fatal || rt->in_emu) return -1;
+    rt->native.active=true;
+    rt->native.interpret_only=true;
+    rt->native.boot=false;
+    rt->native.step=NULL;
+    rt->native.warm_step=NULL;
+    rt->native.region=NULL;
+    rt->native.chain=NULL;
+    rt->native.event_chain=NULL;
+    rt->native.event_loop=false;
+    rt->native.service_continue=false;
+    rt->native.device_direct=true;
+    rt->native.boot_copied=0;
+    rt->native.static_flash_verified=false;
+    rt->native.static_itcm_verified=false;
+    rt->native.arch.msp=rt->native.cpu.r[13];
+    m8rt_native_reg_write(rt,UC_ARM_REG_CPSR,rt->native.cpsr|0x20u);
+    rt->native.arch.cpsr=rt->native.cpsr;
+    m8rt_native_device_bus(rt,true);
+    return 0;
+}
 int m8rt_native_after_reset(m8rt *rt) {
     m8_thumb_code_cache_invalidate(&rt->native.code_cache);
+#ifdef M8RT_RUNTIME_ONLY
+    return m8rt_set_interpreter_mode(rt);
+#else
+    if(rt->native.interpret_only && !rt->native.step)
+        return m8rt_set_interpreter_mode(rt);
     if(!rt->native_boot_app.stats.selected) {
         extern int m8_native_boot_verify_memory(m8_mem *,uint32_t *);
         rt->native_boot_app.config.cold_step=rt->native.step;
@@ -396,6 +422,7 @@ int m8rt_native_after_reset(m8rt *rt) {
     m8rt_native_reg_write(rt,UC_ARM_REG_CPSR,rt->native.cpsr|0x20u);
     rt->native.arch.cpsr=rt->native.cpsr;
     return 0;
+#endif
 }
 #endif
 int m8rt_native_boot_copy(m8rt *rt,uint32_t addr,const void *in,size_t size) {
@@ -726,6 +753,10 @@ event_dispatch:;
 #endif
         if(result) {if(!rt->fatal) m8rt_fail(rt,"native execution fault pc=%08x next=%08x result=%d",pc,rt->native.cpu.r[15],result);return UC_ERR_EXCEPTION;}
         m8rt_native_completed(rt);
+        if(!rt->profile.has_hooks && ++rt->generic_tick_steps>=2048u) {
+            rt->generic_tick_steps=0;
+            m8rt_native_generic_tick(rt);
+        }
     }
     return UC_ERR_OK;
 }
@@ -769,6 +800,9 @@ int m8rt_dump_native_state(m8rt *rt,const char *prefix) {
  * addresses. This runs on a disposable fresh instance, without guest steps. */
 int m8rt_native_session_prepare(m8rt *rt) {
     if(rt->native.active)return 0;
+#ifdef M8RT_RUNTIME_ONLY
+    return m8rt_set_interpreter_mode(rt);
+#else
     extern int m8_native_cold_entry(m8_cpu *,m8_mem *,m8_native_arch *);
     extern int m8_native_boot_verify_memory(m8_mem *,uint32_t *);
     m8_aot_fn (*lookup)(uint32_t)=rt->aot_lookup;
@@ -777,6 +811,7 @@ int m8rt_native_session_prepare(m8rt *rt) {
     return m8rt_set_aot(rt,NULL,NULL) ||
         m8rt_set_native_boot(rt,m8_native_cold_entry,m8_native_boot_verify_memory) ||
         m8rt_set_aot(rt,lookup,entries) || m8rt_set_aot_services(rt,services)?-1:0;
+#endif
 }
 int m8rt_native_session_rebuild(m8rt *rt) {
     m8_thumb_code_cache_invalidate(&rt->native.code_cache);

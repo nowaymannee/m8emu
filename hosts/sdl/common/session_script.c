@@ -157,7 +157,7 @@ static int state_to(script_run *r, FILE *file, const char *label,
                 ",\"pcm_bytes\":%" PRIu64 ",\"display_bytes\":%" PRIu64 ",\"blocks\":%" PRIu64 ",\"selected\":",
                 m8rt_get(s->rt, M8RT_MAIN_ITERS), m8rt_get(s->rt, M8RT_GUEST_CYCLES),
                 m8rt_get(s->rt, M8RT_CYCCNT), m8rt_get(s->rt, M8RT_PC),
-                m8rt_get(s->rt, M8RT_LOCAL_PCM_BYTES)/4, r->held, r->note,
+                m8rt_get(s->rt, m8rt_local_tap_supported(s->rt) ? M8RT_LOCAL_PCM_BYTES : 4u)/4, r->held, r->note,
                 m8rt_get(s->rt, M8RT_HOST_QUEUED_BYTES), cursor, x, y,
                 m8_demo_playhead(s->demo), identity, model, major, minor, patch, font,
                 r->stats.pcm_bytes, r->stats.display_bytes, r->stats.blocks) < 0) return -1;
@@ -269,7 +269,7 @@ int m8_session_script_run(m8_session *s, const char *script, const char *output,
             if (state(&r, arg) < 0) goto close;
         } else if (!strcmp(command, "end") && fields == 1) {
             uint64_t queued = m8rt_get(s->rt, M8RT_HOST_QUEUED_BYTES);
-            uint64_t published_pcm = m8rt_get(s->rt, M8RT_LOCAL_PCM_BYTES);
+            uint64_t published_pcm = m8rt_get(s->rt, m8rt_local_tap_supported(s->rt) ? M8RT_LOCAL_PCM_BYTES : 4u);
             uint64_t published_display = m8rt_get(s->rt, M8RT_CDC_BYTES);
             unsigned model = 0, major = 0, minor = 0, patch = 0, font = 0;
             int identity = m8_demo_identity(s->demo, &model, &major, &minor, &patch, &font);

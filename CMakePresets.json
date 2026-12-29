@@ -256,6 +256,29 @@
         "lhs": "${hostSystemName}",
         "rhs": "Darwin"
       }
+    },
+    {
+      "name": "macos-runtime",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "BUILD_SHARED_LIBS": "ON",
+        "M8_RUNTIME_ONLY": "ON",
+        "M8_BUILD_DESKTOP": "ON",
+        "M8_PORTABLE_BUNDLE": "ON",
+        "BUILD_TESTING": "ON",
+        "CMAKE_BUILD_TYPE": "Release",
+        "M8_PGO": "OFF",
+        "M8_BOLT": "OFF",
+        "CMAKE_C_COMPILER": "/usr/bin/clang",
+        "CMAKE_OSX_ARCHITECTURES": "arm64",
+        "CMAKE_C_FLAGS": "-flto=thin"
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      }
     }
   ],
   "buildPresets": [
@@ -273,6 +296,11 @@
       "name": "macos",
       "configurePreset": "macos",
       "jobs": 4
+    },
+    {
+      "name": "macos-runtime",
+      "configurePreset": "macos-runtime",
+      "jobs": 6
     }
   ]
 }

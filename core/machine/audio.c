@@ -2,12 +2,6 @@
 #include <fenv.h>
 #include <string.h>
 
-#define PRODUCER_ENTRY 0x33f9cu
-#define PRODUCER_HEAD 0x33fdau
-#define PRODUCER_RETURN 0x21828u
-#define RING_HEAD 0x2003b464u
-#define RING_FLAGS 0x20254dccu
-#define RING_POOL 0x2025585cu
 #define LOCAL_QUEUE_BYTES (64u * 256u)
 
 /* The pinned formatter performs numeric min/max, binary32 multiplication by
@@ -36,33 +30,34 @@ int m8rt_convert_audio_block(const uint8_t raw[512],const uint8_t flags[2],uint8
 static void local_hook(uc_engine *uc,uint64_t address,uint32_t size,void *opaque) {
     (void)size; m8rt *rt=opaque; uint64_t start=m8rt_callback_start(false);
     uint8_t head_raw[2];
-    if(m8rt_mem_read(rt,RING_HEAD,head_raw,2)) {
+    const m8_firmware_profile *prof = &rt->profile;
+    if(m8rt_mem_read(rt,prof->audio_ring_head,head_raw,2)) {
         m8rt_fail(rt,"local tap head read failed pc=%05llx",(unsigned long long)address); goto done;
     }
     uint16_t head=m8rt_le16(head_raw);
     unsigned ipsr=m8rt_reg_read(rt,UC_ARM_REG_IPSR)&0x1ff;
     uint32_t sp=m8rt_reg_read(rt,UC_ARM_REG_SP);
     if(head>=71) { m8rt_fail(rt,"local tap invalid head pc=%05llx head=%u",(unsigned long long)address,head);goto done; }
-    if(address==PRODUCER_ENTRY) {
+    if(address==prof->audio_producer_entry) {
         if(rt->local_phase) { m8rt_fail(rt,"local tap entry order phase=%u head=%u",rt->local_phase,head);goto done; }
         uint32_t lr=m8rt_reg_read(rt,UC_ARM_REG_LR), receiver=m8rt_reg_read(rt,UC_ARM_REG_R5);
         uint32_t writer=m8rt_reg_read(rt,UC_ARM_REG_R7);
         if(ipsr!=86) { m8rt_fail(rt,"local tap entry exception ipsr=%u head=%u",ipsr,head);goto done; }
-        if(lr!=(PRODUCER_RETURN|1)) { m8rt_fail(rt,"local tap entry return lr=%08x head=%u",lr,head);goto done; }
+        if(lr!=(prof->audio_producer_return|1)) { m8rt_fail(rt,"local tap entry return lr=%08x head=%u",lr,head);goto done; }
         if(receiver<0x20000000u || receiver>0x2007ffbcu) { m8rt_fail(rt,"local tap entry receiver range receiver=%08x min=20000000 max=2007ffbc",receiver);goto done; }
         if(receiver&3) { m8rt_fail(rt,"local tap entry receiver alignment receiver=%08x mask=3",receiver);goto done; }
         if(writer!=receiver+0x30) { m8rt_fail(rt,"local tap entry writer writer=%08x receiver=%08x offset=30",writer,receiver);goto done; }
         /* Original publisher and caller must still be the executed firmware. */
-        if(memcmp(rt->memory.itcm.host+PRODUCER_ENTRY,rt->memory.flash.host+0x1b4980,124)) {
-            m8rt_fail(rt,"local tap changed publisher pc=%05x",PRODUCER_ENTRY);goto done;
+        if(memcmp(rt->memory.itcm.host+prof->audio_producer_entry,rt->memory.flash.host+prof->audio_flash_offset,124)) {
+            m8rt_fail(rt,"local tap changed publisher pc=%05x",prof->audio_producer_entry);goto done;
         }
         rt->local_head=head; rt->local_sp=sp; rt->local_receiver=receiver;rt->local_writer=writer;
-        int error=m8rt_mem_read(rt,RING_POOL+(uint32_t)head*512,rt->local_raw,512);
-        if(error) { m8rt_fail(rt,"local tap publication sample read failed head=%u address=%08x error=%d",head,RING_POOL+(uint32_t)head*512,error);goto done; }
-        error=m8rt_mem_read(rt,RING_FLAGS+(uint32_t)head*2,rt->local_flags,2);
-        if(error) { m8rt_fail(rt,"local tap publication flag read failed head=%u address=%08x error=%d",head,RING_FLAGS+(uint32_t)head*2,error);goto done; }
+        int error=m8rt_mem_read(rt,prof->audio_ring_pool+(uint32_t)head*512,rt->local_raw,512);
+        if(error) { m8rt_fail(rt,"local tap publication sample read failed head=%u address=%08x error=%d",head,prof->audio_ring_pool+(uint32_t)head*512,error);goto done; }
+        error=m8rt_mem_read(rt,prof->audio_ring_flags+(uint32_t)head*2,rt->local_flags,2);
+        if(error) { m8rt_fail(rt,"local tap publication flag read failed head=%u address=%08x error=%d",head,prof->audio_ring_flags+(uint32_t)head*2,error);goto done; }
         rt->local_phase=1;
-    } else if(address==PRODUCER_HEAD) {
+    } else if(address==prof->audio_producer_head) {
         if(rt->local_phase!=1) { m8rt_fail(rt,"local tap head order phase=%u head=%u",rt->local_phase,head);goto done; }
         if(head!=(rt->local_head+1)%71) { m8rt_fail(rt,"local tap head transition before=%u after=%u",rt->local_head,head);goto done; }
         if(ipsr!=86) { m8rt_fail(rt,"local tap head exception ipsr=%u expected=86",ipsr);goto done; }
@@ -97,10 +92,17 @@ done:
 void m8rt_native_audio_boundary(m8rt *rt,uint32_t pc) {local_hook(NULL,pc,0,rt);}
 #endif
 
+int m8rt_local_tap_supported(const m8rt *rt) {
+    return rt && rt->profile.local_tap_supported ? 1 : 0;
+}
+const char *m8rt_firmware_profile_id(const m8rt *rt) {
+    return rt ? rt->profile.id : "";
+}
 int m8rt_set_audio_tap(m8rt *rt,int local) {
     if(!rt || rt->fatal || rt->in_emu || rt->started) return -1;
+    if(local && !rt->profile.local_tap_supported) return -1;
     if(local && !rt->local_enabled) {
-        const uint32_t pcs[]={PRODUCER_ENTRY,PRODUCER_HEAD,PRODUCER_RETURN};
+        const uint32_t pcs[]={rt->profile.audio_producer_entry,rt->profile.audio_producer_head,rt->profile.audio_producer_return};
         for(unsigned i=0;i<3;i++) {
             uc_err err=uc_hook_add(rt->uc,&rt->local_hooks[i],UC_HOOK_CODE,local_hook,rt,pcs[i],pcs[i]);
             if(err) { m8rt_fail(rt,"local tap hook pc=%05x: %s",pcs[i],uc_strerror(err));return -1; }

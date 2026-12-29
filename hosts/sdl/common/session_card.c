@@ -54,7 +54,8 @@ m8_session_result m8_session_replace(m8_session *s,m8_card *card,m8_session_fact
     candidate.audio=m8live_create(candidate.capacity,0);
     if(!candidate.audio){result=M8_SESSION_NOMEM;goto done;}
     candidate.delivering=1;candidate.progress=SDL_GetTicksNS();
-    candidate.output_origin=candidate.last_frames=m8rt_get(candidate.rt,M8RT_LOCAL_PCM_BYTES)/4;
+    unsigned pcm_field=m8rt_local_tap_supported(candidate.rt)?M8RT_LOCAL_PCM_BYTES:4u;
+    candidate.output_origin=candidate.last_frames=m8rt_get(candidate.rt,pcm_field)/4;
     if(m8_session_fill(&candidate,M8_SESSION_PREPARE)<0||m8_checkpoint_seed(&candidate)<0) {
         snprintf(error,capacity,"Replacement preparation failed: %s",*candidate.error?candidate.error:
             candidate.checkpoint?candidate.checkpoint->error:"audio");result=M8_SESSION_GUEST_FAILED;goto done;
