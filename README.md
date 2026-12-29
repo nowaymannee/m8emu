@@ -10,14 +10,16 @@ This repository and its release APKs contain **no firmware binaries** (`.hex`/`.
 
 On first launch, Android opens the system document picker (`ACTION_OPEN_DOCUMENT`) so you can select your own Teensy 4.1 M8 Headless `.hex` or `.bin` file (including `.hex.txt` downloads). The selected file is copied into private app storage and reused on subsequent launches.
 
+> **Recommended firmware:** **`M8_V6_5_2C_HEADLESS.hex` (`v6.5.2C`)** — matches the iOS app and delivers the highest performance and battery headroom (`local_tap=1` + exact firmware hooks, **`5.11x`** median on macOS). Newer releases like `v6.6.5` also run firmware-agnostically (`3.99x` median on macOS).
+
 ## Tested M8 Headless Firmware Matrix
 
 Verified without per-version symbol patches across five major Teensy 4.1 Headless eras:
 
 | Firmware | Profile | Status | macOS Speed | Notes |
 | --- | --- | --- | --- | --- |
-| `v6.6.5` | `generic-rt1062` | Boots & plays (`0` xruns) | `3.32x – 3.52x` (`99.81%` JIT) | `132% – 146%` realtime, `99.8%` JIT, `0` xruns on Unihertz Titan 2 under active playback + `scrcpy` |
-| `v6.5.2C` | `6.5.2C` (`local_tap=1`) | Boots & plays (`0` xruns) | `3.40x – 3.81x` (`99.78%` JIT) | Exact local tap and session determinism preserved |
+| `v6.6.5` | `generic-rt1062` | Boots & plays (`0` xruns) | `3.99x` median (`4.17x` peak, `99.8%` JIT) | `143.9% – 148.4%` realtime, `0` xruns, `79.2 MiB` PSS on Unihertz Titan 2 (pre-Wave 2 fastmem build) |
+| `v6.5.2C` | `6.5.2C` (`local_tap=1`) | **Recommended** (`0` xruns) | **`5.11x` median** (`7.73x` peak) | Matches iOS app; fastest performance, exact local tap & session determinism |
 | `v5.0.1` | `generic-rt1062` | Boots & plays (`0` xruns) | `2.95x` (`99.63%` JIT) | UAC1 `1.0 ms` EP5 IN |
 | `v4.0.2` | `generic-rt1062` | Boots & plays (`0` xruns) | `2.40x` (`99.17%` JIT) | UAC1 `1.0 ms` EP5 IN |
 | `v3.3.3` | `generic-rt1062` | Boots & plays (`0` xruns) | `2.87x` (`99.62%` JIT) | UAC1 `1.0 ms` EP5 IN |
@@ -34,13 +36,15 @@ Verified without per-version symbol patches across five major Teensy 4.1 Headles
 - `48 kHz` low-latency AAudio FastMixer output (`burst 256`).
 - Direct file-backed SD card storage (`pread`/`pwrite` + `1 MiB` 16×64 KiB write-through cache) — multi-GB FAT32 `card.img` images (up to 32 GiB) use ~1 MiB of RAM instead of loading the entire card into memory, with instant pause/exit and no multi-GB session dumps.
 - Android USB MIDI hot-plug support (`AMidi`).
-- Pure-black fullscreen display with dirty-only rendering and background checkpoint pause/resume.
+- Pure-black fullscreen display with dirty-only rendering, single-pass nearest-neighbor scaling (`integer_scaling=1` skips m8c's intermediate `1440×960` `hd_texture` FBO pass), and background checkpoint pause/resume.
 - Theme-matched letterbox bars and Android status/navigation bar tinting via `0x8001` (with automatic light/dark system bar icons and a toggle in Settings).
 - Native Android **Settings** menu (`Back` / `ESC` / footer `> settings <`): toggle on-screen multi-touch keypad, cycle the 5 keypad skins, toggle theme-matched bars, switch/migrate SD card folder, swap firmware, cold-boot reset, and clean quit.
 - Smart keypad default: stays pure fullscreen on physical QWERTY keyboard phones and automatically enables the multi-touch on-screen keypad on touchscreen-only slab phones.
 
 ### Native ARM64 Thumb-2 JIT & Scheduler Tuning
-- Firmware-agnostic basic-block Thumb-2 → ARM64 JIT with direct block chaining and a block-local VFP register cache.
+- Firmware-agnostic basic-block Thumb-2 → ARM64 JIT with direct block chaining (target PC load moved off the linked hot path), 4 KiB page-straddling 32-bit decode, a block-local VFP register cache, and a shared FPSR sync trampoline.
+- 4 GiB `PROT_NONE` sparse guest fastmem arena with self-healing MMIO traps (zero extra physical RAM, automatic compact fallback) and inline DTCM/OCRAM write checks.
+- Native ARM64 lowering for `LDREX`/`STREX`/`LDREXB`/`LDREXH`/`STREXB`/`STREXH`/`CLREX`, fixed-point `VCVT`, `DSB`/`DMB`/`ISB`, and `CPSID`/`CPSIE`.
 - Zero-hot-overhead cold-stub trampolines for `DWT` (`0xe0001000..0xe0001fff`) and aligned 32-bit `NVIC->ISER/ICER` accesses.
 - Dynamic post-boot idle tick quantum (`main_quantum`), ADPF performance hint session, and big-core thread pinning on Android.
 
@@ -76,7 +80,7 @@ Input assumes a physical QWERTY keyboard (there is no on-screen touch keypad ove
 
 ## Install
 
-Grab the signed firmware-free `arm64-v8a` APK from [Releases](https://github.com/nowaymannee/m8emu/releases/tag/v0.4.0-android.6).
+Grab the signed firmware-free `arm64-v8a` APK from [Releases](https://github.com/nowaymannee/m8emu/releases/tag/v0.4.0-android.7).
 
 If upgrading from a debug-signed build, back up `card.img` and uninstall the debug APK first (different signing key).
 

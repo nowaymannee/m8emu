@@ -818,6 +818,9 @@ int main(int argc, char **argv) {
     ctx.conf.key_start_alt = SDL_SCANCODE_RETURN;
     ctx.conf.key_delete = SDL_SCANCODE_BACKSPACE;
     ctx.conf.key_reset = SDL_SCANCODE_R;
+    /* Skip m8c's intermediate 1440x960 hd_texture FBO pass; keypad_window.c
+     * scales main_texture (480x320) directly to the screen with nearest filtering. */
+    ctx.conf.integer_scaling = 1;
 #endif
     if (o.integer_scale) ctx.conf.integer_scaling = 1;
     ctx.conf.audio_enabled = 1;

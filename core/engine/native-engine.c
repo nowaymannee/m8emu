@@ -384,8 +384,15 @@ int m8rt_set_interpreter_mode(m8rt *rt) {
 #ifdef M8RT_INTERPRETER
     if(!rt->native.jit) {
         const char *no_jit=getenv("M8RT_NO_JIT");
-        if(!no_jit || strcmp(no_jit,"1"))
+        if(!no_jit || strcmp(no_jit,"1")) {
             rt->native.jit=m8_jit_create(&rt->memory,&rt->profile);
+            const char *fm=getenv("M8RT_JIT_FASTMEM");
+            if(rt->native.jit && (!fm || strcmp(fm,"0")) &&
+               rt->memory_offset && rt->memory_reservation && rt->memory_reservation_size) {
+                m8_jit_set_fastmem(rt->native.jit,rt->memory_offset,
+                                   rt->memory_reservation,rt->memory_reservation_size);
+            }
+        }
     }
 #endif
     return 0;
@@ -680,8 +687,10 @@ event_dispatch:;
         if(rt->native.interpret_only && rt->native.jit && !rt->native.arch.itstate &&
            !m8_jit_is_hook_pc(rt->native.jit,pc)) {
             uint32_t tick_limit=2048u;
+            uint32_t rem=rt->generic_tick_steps<tick_limit?
+                (uint32_t)(tick_limit-rt->generic_tick_steps):0u;
             uint32_t jit_budget=(rt->profile.has_hooks || rt->irq_nest)?8192u:
-                (uint32_t)(rt->generic_tick_steps<tick_limit?tick_limit-rt->generic_tick_steps:1u);
+                (rem<64u?64u:rem);
             uint64_t jit_exec=0;
             int jrc=m8_jit_run(rt->native.jit,&rt->native.cpu,&rt->native.arch,
                                jit_budget,&jit_exec);
@@ -692,7 +701,8 @@ event_dispatch:;
                 if(!rt->profile.has_hooks && !rt->irq_nest) {
                     rt->generic_tick_steps+=jit_exec;
                     if(rt->generic_tick_steps>=tick_limit) {
-                        rt->generic_tick_steps=0;
+                        rt->generic_tick_steps-=tick_limit;
+                        if(rt->generic_tick_steps>=tick_limit) rt->generic_tick_steps=0;
                         m8rt_native_generic_tick(rt);
                     }
                 }

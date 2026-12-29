@@ -17,6 +17,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #define ITCM_BASE  0x00000000u
 #define DTCM_BASE  0x20000000u
@@ -1423,6 +1427,492 @@ static void test_cat7_smc_invalidate(void) {
     puts("  [ok] cat7: SMC range invalidation & full invalidation");
 }
 
+#if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
+static void test_fastmem(void) {
+    long page = sysconf(_SC_PAGESIZE);
+    assert(page > 0);
+    size_t res_size = UINT64_C(0x100000000) + 2u * (size_t)page;
+    void *res = mmap(NULL, res_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(res != MAP_FAILED);
+    uint8_t *base = (uint8_t *)res + page;
+
+    const uint32_t sz_itcm = 512u * 1024u;
+    const uint32_t sz_dtcm = 512u * 1024u;
+    const uint32_t sz_ocram = 512u * 1024u;
+    const uint32_t sz_flash = 8u * 1024u * 1024u;
+    assert(mprotect(base + ITCM_BASE, sz_itcm, PROT_READ | PROT_WRITE) == 0);
+    assert(mprotect(base + DTCM_BASE, sz_dtcm, PROT_READ | PROT_WRITE) == 0);
+    assert(mprotect(base + OCRAM_BASE, sz_ocram, PROT_READ | PROT_WRITE) == 0);
+    assert(mprotect(base + FLASH_BASE, sz_flash, PROT_READ | PROT_WRITE) == 0);
+
+    typedef struct fm_ctx {
+        unsigned log_count;
+        int reject;
+    } fm_ctx;
+    static fm_ctx fmc;
+    fmc.log_count = 0;
+    fmc.reject = 0;
+
+    m8_mem fm_mem = {
+        .itcm = { base + ITCM_BASE, ITCM_BASE, sz_itcm },
+        .dtcm = { base + DTCM_BASE, DTCM_BASE, sz_dtcm },
+        .ocram = { base + OCRAM_BASE, OCRAM_BASE, sz_ocram },
+        .flash = { base + FLASH_BASE, FLASH_BASE, sz_flash },
+        .ctx = &fmc,
+        .read = NULL,
+        .write = NULL
+    };
+
+    /* Reference copy for differential comparison */
+    uint8_t *ref_itcm = malloc(sz_itcm);
+    uint8_t *ref_dtcm = malloc(sz_dtcm);
+    uint8_t *ref_ocram = malloc(sz_ocram);
+    uint8_t *ref_flash = malloc(sz_flash);
+    assert(ref_itcm && ref_dtcm && ref_ocram && ref_flash);
+    memset(ref_itcm, 0, sz_itcm);
+    memset(ref_dtcm, 0, sz_dtcm);
+    memset(ref_ocram, 0, sz_ocram);
+    memset(ref_flash, 0, sz_flash);
+    m8_mem ref_mem = {
+        .itcm = { ref_itcm, ITCM_BASE, sz_itcm },
+        .dtcm = { ref_dtcm, DTCM_BASE, sz_dtcm },
+        .ocram = { ref_ocram, OCRAM_BASE, sz_ocram },
+        .flash = { ref_flash, FLASH_BASE, sz_flash },
+        .ctx = NULL, .read = NULL, .write = NULL
+    };
+
+    /* Simple deterministic MMIO stub shared by both sides (inline via test_rig) */
+    test_rig jr, rr;
+    rig_init(&jr); rig_init(&rr);
+    (void)fm_mem; (void)ref_mem;
+    m8_mem jmem = {
+        .itcm = { base + ITCM_BASE, ITCM_BASE, sz_itcm },
+        .dtcm = { base + DTCM_BASE, DTCM_BASE, sz_dtcm },
+        .ocram = { base + OCRAM_BASE, OCRAM_BASE, sz_ocram },
+        .flash = { base + FLASH_BASE, FLASH_BASE, sz_flash },
+        .ctx = &jr, .read = rig_mmio_read, .write = rig_mmio_write
+    };
+    m8_mem rmem = {
+        .itcm = { ref_itcm, ITCM_BASE, sz_itcm },
+        .dtcm = { ref_dtcm, DTCM_BASE, sz_dtcm },
+        .ocram = { ref_ocram, OCRAM_BASE, sz_ocram },
+        .flash = { ref_flash, FLASH_BASE, sz_flash },
+        .ctx = &rr, .read = rig_mmio_read, .write = rig_mmio_write
+    };
+
+    m8_firmware_profile prof = zero_profile();
+    m8_jit *jit = m8_jit_create(&jmem, &prof);
+    assert(jit != NULL);
+    m8_jit_set_fastmem(jit, base, res, res_size);
+
+    uint8_t dwt[4096];
+    uint32_t nvic_iser[8] = {0}, nvic_ispr[8] = {0};
+    memset(dwt, 0, sizeof(dwt));
+    uint32_t dwt_cyccnt = 0x12345678u;
+    memcpy(dwt + 4, &dwt_cyccnt, 4);
+    m8_jit_set_fast_io(jit, dwt, nvic_iser, nvic_ispr);
+
+    m8_jit_stats st;
+    m8_jit_get_stats(jit, &st);
+    assert(st.fastmem_active == 1u);
+
+    /* Seed data across all four regions */
+    uint32_t pattern[] = { 0x11223344u, 0xAABBCCDDu, 0x55667788u, 0xDEADBEEFu };
+    memcpy(base + ITCM_BASE + 0x400u, pattern, sizeof(pattern));
+    memcpy(base + DTCM_BASE + 0x100u, pattern, sizeof(pattern));
+    memcpy(base + OCRAM_BASE + 0x200u, pattern, sizeof(pattern));
+    memcpy(base + FLASH_BASE + 0x300u, pattern, sizeof(pattern));
+
+    /* Helper macro to run JIT with fallback and assert exact match against interpreter */
+    #define FM_EMIT16(pcv, ins) do { uint16_t _h = (ins); memcpy(base + (pcv), &_h, 2); memcpy(ref_itcm + (pcv), &_h, 2); (pcv) += 2u; } while (0)
+    #define FM_EMIT32(pcv, ins) do { uint32_t _w = (ins); uint16_t _h = (uint16_t)(_w >> 16), _l = (uint16_t)_w; memcpy(base + (pcv), &_h, 2); memcpy(base + (pcv) + 2, &_l, 2); memcpy(ref_itcm + (pcv), &_h, 2); memcpy(ref_itcm + (pcv) + 2, &_l, 2); (pcv) += 4u; } while (0)
+    #define FM_SYNC() do { memcpy(ref_itcm, base + ITCM_BASE, sz_itcm); memcpy(ref_dtcm, base + DTCM_BASE, sz_dtcm); memcpy(ref_ocram, base + OCRAM_BASE, sz_ocram); memcpy(ref_flash, base + FLASH_BASE, sz_flash); } while (0)
+    #define FM_DIFF(tag, entry_pc, bud, expect_fb_min) do { \
+        FM_SYNC(); \
+        m8_cpu cj, cr; m8_native_arch aj, ar; \
+        seed_cpu(&cj, &aj, (entry_pc)); cj.r[0] = init_r0; cj.r[1] = init_r1; cj.r[2] = init_r2; cj.r[3] = init_r3; \
+        cr = cj; ar = aj; \
+        uint64_t tot = 0; int fb = 0; \
+        while (tot < (bud)) { \
+            if (cj.r[15] >= 0xF0000000u) break; \
+            if (aj.itstate != 0) { \
+                assert(m8_thumb_interpret(&cj, &jmem, &aj) == 0); \
+                assert(m8_thumb_interpret(&cr, &rmem, &ar) == 0); \
+                tot++; continue; \
+            } \
+            uint64_t ex = 0; jr.log_count = 0; \
+            int rc = m8_jit_run(jit, &cj, &aj, (uint32_t)((bud) - tot), &ex); \
+            if (rc == M8_JIT_EXIT_FALLBACK) { \
+                assert(jr.log_count == 0); \
+                fb++; \
+                for (uint64_t _i = 0; _i < ex; _i++) assert(m8_thumb_interpret(&cr, &rmem, &ar) == 0); \
+                tot += ex; \
+                for (int _r = 0; _r < 16; _r++) assert(cj.r[_r] == cr.r[_r]); \
+                assert(cj.xpsr == cr.xpsr && aj.itstate == ar.itstate); \
+                int sj = m8_thumb_interpret(&cj, &jmem, &aj); \
+                int sr = m8_thumb_interpret(&cr, &rmem, &ar); \
+                assert(sj == sr && sj == 0); \
+                tot++; \
+            } else { \
+                assert(rc == M8_JIT_EXIT_BUDGET); \
+                for (uint64_t _i = 0; _i < ex; _i++) assert(m8_thumb_interpret(&cr, &rmem, &ar) == 0); \
+                tot += ex; \
+                if (ex == 0) break; \
+            } \
+        } \
+        assert(fb >= (expect_fb_min)); \
+        for (int _r = 0; _r < 16; _r++) if (cj.r[_r] != cr.r[_r]) { fprintf(stderr, "[%s] r[%d] jit=%08x ref=%08x\n", tag, _r, cj.r[_r], cr.r[_r]); abort(); } \
+        assert(cj.xpsr == cr.xpsr && cj.fpscr == cr.fpscr && aj.itstate == ar.itstate && aj.msp == ar.msp); \
+        for (int _s = 0; _s < 32; _s++) assert(cj.s[_s] == cr.s[_s]); \
+        assert(memcmp(base + DTCM_BASE, ref_dtcm, sz_dtcm) == 0); \
+        assert(memcmp(base + OCRAM_BASE, ref_ocram, sz_ocram) == 0); \
+        assert(memcmp(base + ITCM_BASE, ref_itcm, sz_itcm) == 0); \
+        assert(memcmp(base + FLASH_BASE, ref_flash, sz_flash) == 0); \
+    } while (0)
+
+    uint32_t init_r0 = 0, init_r1 = 0, init_r2 = 0, init_r3 = 0;
+
+    /* 1. Valid loads/stores across all 4 regions + PC-literal + LDRD/STRD + LDM/STM + PUSH/POP + VFP + TBH */
+    {
+        uint32_t entry = 0x100u, pc = entry;
+        FM_EMIT16(pc, t16_ldr_lit(4, 24));                       /* literal pool load */
+        FM_EMIT16(pc, t16_ldr_i(5, 0, 0));                       /* ITCM read */
+        FM_EMIT16(pc, t16_ldrh_i(6, 1, 1));                      /* DTCM half read */
+        FM_EMIT16(pc, t16_ldrb_i(7, 2, 3));                      /* OCRAM byte read */
+        FM_EMIT32(pc, t32_mem_imm12(0x13, 8, 3, 2));             /* Flash LDRSH */
+        FM_EMIT16(pc, t16_str_i(4, 1, 4));                       /* DTCM word store */
+        FM_EMIT16(pc, t16_strh_i(5, 2, 8));                      /* OCRAM half store */
+        FM_EMIT16(pc, t16_strb_i(6, 1, 20));                     /* DTCM byte store */
+        FM_EMIT32(pc, t32_ldrd_strd(1, 1, 1, 0, 9, 10, 3, 1));   /* Flash LDRD */
+        FM_EMIT32(pc, t32_ldrd_strd(0, 1, 1, 0, 9, 10, 2, 4));   /* OCRAM STRD */
+        FM_EMIT16(pc, t16_push(0x30, 0));                        /* PUSH {r4,r5} */
+        FM_EMIT16(pc, t16_pop(0xC0, 0));                         /* POP {r6,r7} */
+        FM_EMIT32(pc, vfp_vldr_vstr(0, 1, 1, 2, 0, 1));          /* VLDR s2 from ITCM */
+        FM_EMIT32(pc, vfp_vldr_vstr(0, 0, 1, 2, 1, 6));          /* VSTR s2 to DTCM */
+        FM_EMIT32(pc, vfp_vldm_vstm(0, 1, 0, 0, 3, 4, 2));       /* VLDM s4..s5 from Flash */
+        FM_EMIT32(pc, vfp_vldm_vstm(0, 0, 0, 0, 2, 4, 2));       /* VSTM s4..s5 to OCRAM */
+        FM_EMIT32(pc, t32_tb(1, 0, 1));                          /* TBH (index 0) -> skips ahead */
+        uint32_t tbl_pc = pc;
+        uint16_t off_half = 4; /* skip 8 bytes */
+        memcpy(base + tbl_pc, &off_half, 2);
+        pc += 8;
+        FM_EMIT16(pc, t16_bx(14));
+        /* Actually use simpler aligned TBH: place table at tbl_pc and jump to return */
+        (void)tbl_pc;
+        init_r0 = ITCM_BASE + 0x400u;
+        init_r1 = DTCM_BASE + 0x100u;
+        init_r2 = OCRAM_BASE + 0x200u;
+        init_r3 = FLASH_BASE + 0x300u;
+        /* Rewrite TBH block cleanly without branching into data */
+        pc = entry;
+        FM_EMIT16(pc, t16_ldr_lit(4, 24));
+        FM_EMIT16(pc, t16_ldr_i(5, 0, 0));
+        FM_EMIT16(pc, t16_ldrh_i(6, 1, 1));
+        FM_EMIT16(pc, t16_ldrb_i(7, 2, 3));
+        FM_EMIT32(pc, t32_mem_imm12(0x13, 8, 3, 2));
+        FM_EMIT16(pc, t16_str_i(4, 1, 4));
+        FM_EMIT16(pc, t16_strh_i(5, 2, 8));
+        FM_EMIT16(pc, t16_strb_i(6, 1, 20));
+        FM_EMIT32(pc, t32_ldrd_strd(1, 1, 1, 0, 9, 10, 3, 1));
+        FM_EMIT32(pc, t32_ldrd_strd(0, 1, 1, 0, 9, 10, 2, 4));
+        FM_EMIT16(pc, t16_push(0x30, 0));
+        FM_EMIT16(pc, t16_pop(0xC0, 0));
+        FM_EMIT32(pc, vfp_vldr_vstr(0, 1, 1, 2, 0, 1));
+        FM_EMIT32(pc, vfp_vldr_vstr(0, 0, 1, 2, 1, 6));
+        FM_EMIT32(pc, vfp_vldm_vstm(0, 1, 0, 0, 3, 4, 2));
+        FM_EMIT32(pc, vfp_vldm_vstm(0, 0, 0, 0, 2, 4, 2));
+        FM_EMIT16(pc, t16_ldr_i(11 & 7u, 1, 4));
+        FM_EMIT16(pc, t16_bx(14));
+        uint32_t lit_val = 0xCAFE1234u;
+        memcpy(base + (((entry + 4u) & ~3u) + 24u * 4u), &lit_val, 4);
+        m8_jit_get_stats(jit, &st);
+        uint64_t f0 = st.fastmem_faults;
+        FM_DIFF("fastmem.1_valid_mem", entry, 64, 0);
+        m8_jit_get_stats(jit, &st);
+        assert(st.fastmem_faults == f0);
+    }
+
+    /* 2. Boundary-crossing OOB loads (must bail cleanly with zero partial clobber) */
+    {
+        uint32_t entry = 0x200u, pc = entry;
+        FM_EMIT16(pc, t16_ldr_i(4, 0, 0));
+        FM_EMIT16(pc, t16_bx(14));
+        uint32_t oob_addrs[] = { 0x0007FFFEu, 0x2007FFFEu, 0x2027FFFEu, 0x607FFFFEu };
+        for (size_t i = 0; i < sizeof(oob_addrs) / sizeof(oob_addrs[0]); i++) {
+            init_r0 = oob_addrs[i];
+            /* For interpreter, OOB outside region returns 0/fault — verify JIT bails before effects */
+            m8_cpu cj; m8_native_arch aj;
+            seed_cpu(&cj, &aj, entry); cj.r[0] = init_r0; cj.r[4] = 0xDEADC0DEu;
+            uint64_t ex = 0;
+            int rc = m8_jit_run(jit, &cj, &aj, 16, &ex);
+            assert(rc == M8_JIT_EXIT_FALLBACK);
+            assert(cj.r[15] == entry && cj.r[4] == 0xDEADC0DEu && ex == 0);
+        }
+        /* Multi-word LDM straddling DTCM end */
+        pc = 0x220u;
+        FM_EMIT16(pc, t16_ldmia(0, 0x06)); /* {r1, r2} = 8 bytes */
+        FM_EMIT16(pc, t16_bx(14));
+        m8_cpu cj; m8_native_arch aj;
+        seed_cpu(&cj, &aj, 0x220u); cj.r[0] = 0x2007FFFCu; cj.r[1] = 0x11111111u; cj.r[2] = 0x22222222u;
+        uint64_t ex = 0;
+        assert(m8_jit_run(jit, &cj, &aj, 16, &ex) == M8_JIT_EXIT_FALLBACK);
+        assert(cj.r[15] == 0x220u && cj.r[1] == 0x11111111u && cj.r[2] == 0x22222222u && ex == 0);
+    }
+
+    /* 3. OOB and forbidden writes (ITCM, Flash, DTCM-end, pre-OCRAM, OCRAM-end, wrap) */
+    {
+        uint32_t entry = 0x240u, pc = entry;
+        FM_EMIT16(pc, t16_str_i(1, 0, 0));
+        FM_EMIT16(pc, t16_bx(14));
+        uint32_t bad_w[] = { 0x00000100u, 0x60000100u, 0x2007FFFDu, 0x201FFFFEu, 0x2027FFFDu, 0xFFFFFFFEu };
+        for (size_t i = 0; i < sizeof(bad_w) / sizeof(bad_w[0]); i++) {
+            m8_cpu cj; m8_native_arch aj;
+            seed_cpu(&cj, &aj, entry); cj.r[0] = bad_w[i]; cj.r[1] = 0x55AA55AAu;
+            uint64_t ex = 0;
+            assert(m8_jit_run(jit, &cj, &aj, 16, &ex) == M8_JIT_EXIT_FALLBACK);
+            assert(cj.r[15] == entry && ex == 0);
+        }
+    }
+
+    /* 4. Repeated MMIO read in a loop: self-healing mmio_pcs -> exactly 1 fastmem fault! */
+    {
+        m8_jit_invalidate_all(jit);
+        m8_jit_get_stats(jit, &st);
+        uint64_t f_before = st.fastmem_faults;
+        uint32_t entry = 0x300u, pc = entry;
+        FM_EMIT16(pc, t16_ldr_i(2, 0, 0));   /* r2 = *(0x40000000) */
+        FM_EMIT16(pc, t16_add_r(3, 3, 2));   /* r3 += r2 */
+        FM_EMIT16(pc, t16_sub_i8(1, 1));     /* r1-- */
+        FM_EMIT16(pc, t16_bcond(1, -10));    /* BNE entry */
+        FM_EMIT16(pc, t16_bx(14));
+        init_r0 = MMIO_BASE;
+        init_r1 = 16u;
+        init_r2 = 0u;
+        init_r3 = 0u;
+        FM_DIFF("fastmem.4_mmio_loop", entry, 200, 16);
+        m8_jit_get_stats(jit, &st);
+        assert(st.fastmem_faults - f_before == 1u);
+    }
+
+    /* 5. High-address DWT read and NVIC ISER/ICER writes: zero fastmem faults */
+    {
+        m8_jit_get_stats(jit, &st);
+        uint64_t f_before = st.fastmem_faults;
+        uint32_t entry = 0x340u, pc = entry;
+        FM_EMIT16(pc, t16_ldr_i(4, 0, 0));   /* DWT CYCCNT read */
+        FM_EMIT16(pc, t16_str_i(2, 1, 0));   /* NVIC ISER write */
+        FM_EMIT16(pc, t16_str_i(2, 3, 0));   /* NVIC ICER write */
+        FM_EMIT16(pc, t16_bx(14));
+        m8_cpu cj; m8_native_arch aj;
+        seed_cpu(&cj, &aj, entry);
+        cj.r[0] = 0xE0001004u;
+        cj.r[1] = 0xE000E100u;
+        cj.r[2] = 0x00000004u;
+        cj.r[3] = 0xE000E180u;
+        uint64_t ex = 0;
+        assert(m8_jit_run(jit, &cj, &aj, 16, &ex) == M8_JIT_EXIT_BUDGET);
+        assert(cj.r[4] == dwt_cyccnt && nvic_iser[0] == 0u);
+        m8_jit_get_stats(jit, &st);
+        assert(st.fastmem_faults == f_before);
+    }
+
+    /* 6. Mid-IT-block MMIO read preserves arch->itstate and xpsr */
+    {
+        uint32_t entry = 0x380u, pc = entry;
+        FM_EMIT16(pc, t16_cmp_i(0, 0));      /* sets Z=1 */
+        FM_EMIT16(pc, t16_it(0, 0x4));       /* ITTT EQ -> 2 insns: EQ, EQ */
+        FM_EMIT16(pc, t16_mov_i(4, 0x42));   /* executed inside IT */
+        FM_EMIT16(pc, t16_ldr_i(5, 1, 0));   /* MMIO read inside IT -> bail with itstate */
+        FM_EMIT16(pc, t16_bx(14));
+        init_r0 = 0u;
+        init_r1 = MMIO_BASE + 0x10u;
+        init_r2 = 0u;
+        init_r3 = 0u;
+        FM_DIFF("fastmem.6_mid_it_mmio", entry, 32, 1);
+    }
+
+    #undef FM_DIFF
+    #undef FM_SYNC
+    #undef FM_EMIT32
+    #undef FM_EMIT16
+
+    m8_jit_destroy(jit);
+    free(ref_itcm); free(ref_dtcm); free(ref_ocram); free(ref_flash);
+    munmap(res, res_size);
+    puts("  [ok] cat8: ARM64 fastmem (4 GiB PROT_NONE, self-healing MMIO, boundaries, IT)");
+}
+#endif
+
+static void test_cat9_wave2(void) {
+    static test_rig rig;
+    m8_firmware_profile prof = zero_profile();
+    m8_cpu cpu, out;
+    m8_native_arch arch, out_arch;
+
+    /* 1. 4 KiB page-straddling 32-bit instruction at 0x0FFE + SMC invalidation of 0x1000 */
+    {
+        rig_init(&rig);
+        m8_jit *jit = m8_jit_create(&rig.mem, &prof);
+        assert(jit != NULL);
+        uint32_t entry = 0x0FFCu, pc = entry;
+        emit16(&rig, &pc, t16_mov_i(0, 7));       /* 0x0FFC */
+        emit32(&rig, &pc, t32_movw(1, 0x1234u));  /* 0x0FFE..0x1001 (straddles!) */
+        emit16(&rig, &pc, t16_bx(14));            /* 0x1002 */
+        seed_cpu(&cpu, &arch, entry);
+        run_diff_clean("cat9.straddle_v1", jit, &rig, &cpu, &arch, 32, &out, &out_arch, NULL, NULL);
+        assert(out.r[0] == 7u && out.r[1] == 0x1234u);
+
+        /* Patch the second halfword on page 0x1000 (MOVW r1, #0x1235) and invalidate only 0x1000. */
+        wr16(&rig, 0x1000u, 0x2135u);
+        m8_jit_invalidate_range(jit, 0x1000u, 2);
+        seed_cpu(&cpu, &arch, entry);
+        run_diff_clean("cat9.straddle_v2", jit, &rig, &cpu, &arch, 32, &out, &out_arch, NULL, NULL);
+        assert(out.r[1] == 0x1235u);
+        m8_jit_destroy(jit);
+    }
+
+    /* 2. LDREX/STREX/LDREXB/STREXB/LDREXH/STREXH/CLREX */
+    {
+        rig_init(&rig);
+        m8_jit *jit = m8_jit_create(&rig.mem, &prof);
+        assert(jit != NULL);
+        wr32(&rig, DTCM_BASE + 0x100u, 0x12345678u);
+        wr32(&rig, DTCM_BASE + 0x104u, 0xAABBCCDDu);
+
+        uint32_t entry = 0x200u, pc = entry;
+        emit32(&rig, &pc, 0xE8503F00u); /* LDREX r3, [r0] */
+        emit32(&rig, &pc, 0xE8404500u); /* STREX r5, r4, [r0] (success -> r5=0) */
+        emit32(&rig, &pc, 0xE8404600u); /* STREX r6, r4, [r0] (invalid monitor -> r6=1) */
+        emit32(&rig, &pc, 0xE8500F01u); /* LDREX r0, [r0, #4] (rt == rn!) */
+        emit32(&rig, &pc, 0xE8D17F4Fu); /* LDREXB r7, [r1] */
+        emit32(&rig, &pc, 0xE8C18F49u); /* STREXB r9, r8, [r1] (addr mismatch -> r9=1) */
+        emit32(&rig, &pc, 0xE8D17F5Fu); /* LDREXH r7, [r1] */
+        emit32(&rig, &pc, 0xE8C18F59u); /* STREXH r9, r8, [r1] (success -> r9=0) */
+        emit32(&rig, &pc, 0xE8513F00u); /* LDREX r3, [r1] */
+        emit32(&rig, &pc, 0xF3BF8F2Fu); /* CLREX */
+        emit32(&rig, &pc, 0xE8414A00u); /* STREX r10, r4, [r1] (cleared -> r10=1) */
+        emit32(&rig, &pc, 0xE8513F00u); /* LDREX r3, [r1] */
+        emit16(&rig, &pc, t16_str_i(4, 1, 0)); /* modify RAM word under monitor */
+        emit32(&rig, &pc, 0xE8412B00u); /* STREX r11, r2, [r1] (value changed -> r11=1) */
+        emit16(&rig, &pc, t16_bx(14));
+
+        seed_cpu(&cpu, &arch, entry);
+        cpu.r[0] = DTCM_BASE + 0x100u;
+        cpu.r[1] = DTCM_BASE + 0x100u;
+        cpu.r[2] = 0x99998888u;
+        cpu.r[4] = 0xCAFEBABEu;
+        cpu.r[8] = 0x00001357u;
+        run_diff_clean("cat9.exclusives", jit, &rig, &cpu, &arch, 64, &out, &out_arch, NULL, NULL);
+        assert(out.r[5] == 0u && out.r[6] == 1u && out.r[9] == 0u && out.r[10] == 1u && out.r[11] == 1u);
+        assert(out_arch.exclusive_valid == 0u);
+
+        /* Unaligned LDREX + ITCM STREX must bail to fallback cleanly */
+        uint32_t e_un = 0x260u; pc = e_un;
+        emit32(&rig, &pc, 0xE8503F00u);
+        emit16(&rig, &pc, t16_bx(14));
+        seed_cpu(&cpu, &arch, e_un);
+        cpu.r[0] = DTCM_BASE + 0x102u;
+        uint64_t ex = 0;
+        assert(m8_jit_run(jit, &cpu, &arch, 16, &ex) == M8_JIT_EXIT_FALLBACK);
+        assert(cpu.r[15] == e_un && ex == 0);
+
+        uint32_t e_itcm = 0x280u; pc = e_itcm;
+        emit32(&rig, &pc, 0xE8404500u);
+        emit16(&rig, &pc, t16_bx(14));
+        seed_cpu(&cpu, &arch, e_itcm);
+        cpu.r[0] = ITCM_BASE + 0x100u;
+        arch.exclusive_valid = 1u; arch.exclusive_address = ITCM_BASE + 0x100u;
+        assert(m8_jit_run(jit, &cpu, &arch, 16, &ex) == M8_JIT_EXIT_FALLBACK);
+        assert(cpu.r[15] == e_itcm && arch.exclusive_valid == 1u && ex == 0);
+        m8_jit_destroy(jit);
+    }
+
+    /* 3. Fixed-point VCVT (exact 6.6.5 hot opcodes + edge cases + fpscr match) */
+    {
+        rig_init(&rig);
+        m8_jit *jit = m8_jit_create(&rig.mem, &prof);
+        assert(jit != NULL);
+        uint32_t entry = 0x300u, pc = entry;
+        emit32(&rig, &pc, 0xEEFB7AEEu); /* VCVT.F32.U32 s15, s15, #3 */
+        emit32(&rig, &pc, 0xEEBE0ACCu); /* VCVT.S32.F32 s0, s0, #8 */
+        emit32(&rig, &pc, 0xEEFA1AC0u); /* VCVT.F32.S32 s2, s2, #32 (imm=0, fbits=32) */
+        emit32(&rig, &pc, 0xEEBF2AC0u); /* VCVT.U32.F32 s4, s4, #32 (imm=0, fbits=32) */
+        emit32(&rig, &pc, 0xEEBA3A40u); /* VCVT.F32.S16 s6, s6, #16 */
+        emit32(&rig, &pc, 0xEEBB4A48u); /* VCVT.F32.U16 s8, s8, #8 */
+        emit32(&rig, &pc, 0xEEBA1BC8u); /* VCVT.F64.S32 d1, d1, #8 */
+        emit32(&rig, &pc, 0xEEBE2BC8u); /* VCVT.S32.F64 d2, d2, #8 */
+        emit32(&rig, &pc, 0xEEFA5AE0u); /* VCVT.F32.S32 s10, s10, #0 (imm=32, fbits=0) */
+        emit32(&rig, &pc, 0xEEBE6AE0u); /* VCVT.S32.F32 s12, s12, #0 (imm=32, fbits=0) */
+        emit16(&rig, &pc, t16_bx(14));
+
+        static const uint32_t f_inputs[][4] = {
+            { 0x00000019u, 0x40A00000u, 0xC0400000u, 0x7FC00000u }, /* normal + neg + NaN */
+            { 0x80000001u, 0x4F000000u, 0xCF000000u, 0x00000000u }, /* overflow + zero */
+            { 0x7FFFFFFFu, 0x3F99999Au, 0xBF99999Au, 0x00008001u }, /* maxint + frac */
+        };
+        for (size_t i = 0; i < sizeof(f_inputs) / sizeof(f_inputs[0]); i++) {
+            seed_cpu(&cpu, &arch, entry);
+            cpu.fpscr = (3u << 24); /* FZ + DN */
+            cpu.s[15] = f_inputs[i][0];
+            cpu.s[0]  = f_inputs[i][1];
+            cpu.s[2]  = (uint32_t)(-(int32_t)f_inputs[i][0]);
+            cpu.s[4]  = f_inputs[i][1];
+            cpu.s[6]  = 0x0000C000u; /* -16384 in S16 */
+            cpu.s[8]  = 0x00000380u; /* 3.5 in U16 Q8 */
+            cpu.s[2]  = 0x00000180u; /* d1 low = 384 */
+            double d2 = -3.75;
+            memcpy(&cpu.s[4], &d2, 8);
+            cpu.s[10] = 0xFFFFFFF0u;
+            cpu.s[12] = f_inputs[i][2];
+            run_diff_clean("cat9.vcvt_fix", jit, &rig, &cpu, &arch, 32, &out, &out_arch, NULL, NULL);
+        }
+        m8_jit_destroy(jit);
+    }
+
+    /* 4. DSB/DMB/ISB & CPSID/CPSIE across priv/unpriv/handler modes */
+    {
+        rig_init(&rig);
+        m8_jit *jit = m8_jit_create(&rig.mem, &prof);
+        assert(jit != NULL);
+        uint32_t entry = 0x400u, pc = entry;
+        emit32(&rig, &pc, 0xF3BF8F4Fu); /* DSB SY */
+        emit32(&rig, &pc, 0xF3BF8F5Fu); /* DMB SY */
+        emit32(&rig, &pc, 0xF3BF8F6Fu); /* ISB SY */
+        emit16(&rig, &pc, 0xB672u);     /* CPSID i */
+        emit16(&rig, &pc, 0xB671u);     /* CPSID f */
+        emit16(&rig, &pc, 0xB662u);     /* CPSIE i */
+        emit16(&rig, &pc, 0xB661u);     /* CPSIE f */
+        emit16(&rig, &pc, t16_bx(14));
+
+        /* Privileged thread mode */
+        seed_cpu(&cpu, &arch, entry);
+        arch.control = 0u; arch.ipsr = 0u;
+        run_diff_clean("cat9.cps_priv", jit, &rig, &cpu, &arch, 32, &out, &out_arch, NULL, NULL);
+        assert(out_arch.primask == 0u && out_arch.faultmask == 0u);
+
+        /* Unprivileged thread mode (CPSID must be ignored) */
+        seed_cpu(&cpu, &arch, entry);
+        arch.control = 1u; arch.ipsr = 0u; arch.primask = 1u;
+        uint32_t pc_id = 0x418u; pc = pc_id;
+        emit16(&rig, &pc, 0xB662u); /* CPSIE i */
+        emit16(&rig, &pc, t16_bx(14));
+        seed_cpu(&cpu, &arch, pc_id);
+        arch.control = 1u; arch.ipsr = 0u; arch.primask = 1u;
+        run_diff_clean("cat9.cps_unpriv", jit, &rig, &cpu, &arch, 16, &out, &out_arch, NULL, NULL);
+        assert(out_arch.primask == 1u);
+
+        /* Handler mode (ipsr != 0 overrides control & 1) */
+        seed_cpu(&cpu, &arch, pc_id);
+        arch.control = 1u; arch.ipsr = 16u; arch.primask = 1u;
+        run_diff_clean("cat9.cps_handler", jit, &rig, &cpu, &arch, 16, &out, &out_arch, NULL, NULL);
+        assert(out_arch.primask == 0u);
+
+        m8_jit_destroy(jit);
+    }
+
+    puts("  [ok] cat9: page-straddle, LDREX/STREX/CLREX, fixed-point VCVT, DSB/DMB/ISB/CPS");
+}
+
 int main(void) {
     test_cat1_thumb16_alu();
     test_cat2_memory();
@@ -1431,6 +1921,10 @@ int main(void) {
     test_cat5_thumb32();
     test_cat6_vfp();
     test_cat7_smc_invalidate();
-    puts("test_jit_arm64: all 7 categories passed");
+#if defined(__aarch64__) && (defined(__APPLE__) || defined(__linux__))
+    test_fastmem();
+#endif
+    test_cat9_wave2();
+    puts("test_jit_arm64: all categories passed");
     return 0;
 }

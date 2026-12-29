@@ -15,7 +15,7 @@ set(SDL_EXAMPLES OFF CACHE BOOL "Disable SDL3 examples" FORCE)
 add_subdirectory("${M8_SDL_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/SDL" EXCLUDE_FROM_ALL)
 
 set(M8_RUNTIME_ONLY ON CACHE BOOL "Build firmware-free portable runtime" FORCE)
-set(M8_COMPACT_MEMORY ON CACHE BOOL "Use checked compact guest backing" FORCE)
+set(M8_COMPACT_MEMORY OFF CACHE BOOL "Use 4 GiB PROT_NONE sparse guest arena for JIT fastmem" FORCE)
 set(M8_BUILD_SDL ON CACHE BOOL "Build the SDL3 host library" FORCE)
 set(M8_BUILD_DESKTOP ON CACHE BOOL "Build the SDL3 host library" FORCE)
 set(M8_PORTABLE_BUNDLE OFF CACHE BOOL "Disable desktop portable bundle layout on Android" FORCE)

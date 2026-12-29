@@ -18,9 +18,12 @@ typedef struct m8_jit_stats {
     uint64_t cache_flushes;
     uint64_t jit_entries;
     uint64_t fallback_exits;
+    uint64_t fastmem_faults;
+    uint32_t fastmem_active;
 } m8_jit_stats;
 
 m8_jit *m8_jit_create(const m8_mem *mem, const m8_firmware_profile *profile);
+void    m8_jit_set_fastmem(m8_jit *jit, uint8_t *mem_offset, void *res_base, size_t res_size);
 void    m8_jit_set_fast_io(m8_jit *jit, uint8_t *dwt, uint32_t *nvic_iser, const uint32_t *nvic_ispr);
 void    m8_jit_destroy(m8_jit *jit);
 void    m8_jit_invalidate_all(m8_jit *jit);
