@@ -744,7 +744,7 @@ public class M8Activity extends SDLActivity {
             return;
         }
         String fwName = mFirmwarePath != null ? new File(mFirmwarePath).getName() : "none";
-        String msg = "M8Emu v0.4.0-android.4\n\n"
+        String msg = "M8Emu v0.4.0-android.5\n\n"
             + "SD Card: " + shortDisplayPath(getStorageDir(this)) + "\n"
             + "Firmware: " + fwName + "\n\n"
             + "Physical QWERTY Keys:\n"

@@ -2,6 +2,7 @@
  * the original Headless firmware. */
 #include "demo.h"
 #include <SDL3/SDL.h>
+#include <ctype.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -186,10 +187,23 @@ int m8_demo_line(m8_demo *d, unsigned line, char *out, size_t capacity) {
     return 1;
 }
 
+static int contains_ci(const char *haystack, const char *needle) {
+    if (!needle[0]) return 1;
+    for (const char *h = haystack; *h; ++h) {
+        const char *p = h, *q = needle;
+        while (*p && *q && tolower((unsigned char)*p) == tolower((unsigned char)*q)) {
+            ++p;
+            ++q;
+        }
+        if (!*q) return 1;
+    }
+    return 0;
+}
+
 static int contains(m8_demo *d, const char *text) {
     update_lines(d);
     for (unsigned i = 0; i < d->line_count; ++i)
-        if (strstr(d->lines[i], text)) return 1;
+        if (contains_ci(d->lines[i], text)) return 1;
     return 0;
 }
 

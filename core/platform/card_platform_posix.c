@@ -140,12 +140,23 @@ static int make_directories(m8_card_platform *card)
 static int durable_directory(m8_card_platform *card)
 {
     int fd = open(card->directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd < 0) return fail(card, "Cannot open card directory: %s", strerror(errno));
+    if (fd < 0) {
+#ifdef __ANDROID__
+        if (errno == EACCES || errno == EPERM || errno == ENOTSUP || errno == EOPNOTSUPP)
+            return 0;
+#endif
+        return fail(card, "Cannot open card directory: %s", strerror(errno));
+    }
     int result = fsync(fd), error = errno;
     close(fd);
     /* Match the existing host policy where directory fsync is unsupported. */
+#ifdef __ANDROID__
+    if (result && error != EINVAL && error != ENOTSUP && error != EOPNOTSUPP && error != EPERM && error != EROFS)
+        return fail(card, "Cannot sync card directory: %s", strerror(error));
+#else
     if (result && error != EINVAL && error != ENOTSUP && error != EOPNOTSUPP)
         return fail(card, "Cannot sync card directory: %s", strerror(error));
+#endif
     return 0;
 }
 static int fd_read(void *context, size_t offset, unsigned char *out, size_t n)
@@ -232,7 +243,17 @@ static int stage_image(m8_card_platform *card, const char *target, size_t size,
         }
         offset += n;
     }
-    if (fsync(fd)) { fail(card, "Cannot sync card file: %s", strerror(errno)); goto done; }
+    if (fsync(fd)) {
+#ifdef __ANDROID__
+        if (errno != EINVAL && errno != ENOTSUP && errno != EOPNOTSUPP) {
+            fail(card, "Cannot sync card file: %s", strerror(errno));
+            goto done;
+        }
+#else
+        fail(card, "Cannot sync card file: %s", strerror(errno));
+        goto done;
+#endif
+    }
     if (verify_readback) {
         for (size_t offset = 0; offset < size;) {
             size_t n = size - offset < COPY_SIZE ? size - offset : COPY_SIZE;
@@ -293,7 +314,17 @@ m8_card_platform *m8_card_platform_open(const char *path, int read_only, int cre
     if (card->lock_fd < 0 || fstat(card->lock_fd, &lock_stat) || !S_ISREG(lock_stat.st_mode)) {
         fail(card, "Cannot open regular card lock: %s", strerror(errno)); goto failed;
     }
-    if (flock(card->lock_fd, LOCK_EX | LOCK_NB)) { fail(card, "Card is in use: %s", card->path); goto failed; }
+    if (flock(card->lock_fd, LOCK_EX | LOCK_NB)) {
+#ifdef __ANDROID__
+        if (errno != ENOSYS && errno != EOPNOTSUPP && errno != EINVAL && errno != EPERM) {
+            fail(card, "Card is in use: %s (%s)", card->path, strerror(errno));
+            goto failed;
+        }
+#else
+        fail(card, "Card is in use: %s", card->path);
+        goto failed;
+#endif
+    }
     /* Recheck after lock acquisition; another owner may have replaced it. */
     if (regular_path(card, card->path, create) || regular_path(card, card->backup, 1)) goto failed;
     if (lstat(card->path, &card->source_stat)) {
