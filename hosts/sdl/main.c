@@ -199,7 +199,13 @@ static double number(const char *s) {
     return errno || end == s || *end || !isfinite(value) ? -1 : value;
 }
 static int parse(int argc, char **argv, options *o) {
-    *o = (options){.firmware=M8_DEFAULT_FIRMWARE, .seconds=-1, .queue_ms=M8_NATIVE_AUDIO_QUEUE_MS, .slice_us=3000, .fps=60, .display_kib=256, .poll_ms=M8_NATIVE_POLL_MS, .audio_frames=256, .native_engine=-1, .native_boot=-1, .vsync=-1, .keypad=-1, .keypad_theme=-1, .midi=-1};
+    *o = (options){.firmware=M8_DEFAULT_FIRMWARE, .seconds=-1, .queue_ms=M8_NATIVE_AUDIO_QUEUE_MS, .slice_us=3000, .fps=60, .display_kib=256, .poll_ms=M8_NATIVE_POLL_MS, .audio_frames=256, .native_engine=-1, .native_boot=-1, .vsync=-1,
+#ifdef __ANDROID__
+        .keypad=1, .keypad_theme=-1, .midi=1
+#else
+        .keypad=-1, .keypad_theme=-1, .midi=-1
+#endif
+    };
     unsigned media = 0;
     for (int i = 1; i < argc; ++i) {
         const char *a = argv[i];
@@ -642,12 +648,50 @@ static int record_input(FILE *file, input_record *last, const m8_worker_state *s
     return fflush(file) || ferror(file) ? -1 : 0;
 }
 
+#ifdef __ANDROID__
+static int android_worker_op_sync(m8_worker *worker, int pause_req,
+                                  m8_session *s, m8_card *card, int dirty) {
+    if (!worker) return 0;
+    m8_session_result rc = pause_req ? m8_worker_pause(worker) : m8_worker_resume(worker);
+    if (rc != M8_SESSION_OK) return -1;
+    uint64_t deadline = SDL_GetTicksNS() + UINT64_C(2000000000);
+    m8_worker_reply reply = {0};
+    while (SDL_GetTicksNS() < deadline) {
+        if (m8_worker_take_reply(worker, &reply)) {
+            int ok = (reply.result == M8_SESSION_OK);
+            m8_worker_reply_release(&reply);
+            if (pause_req && ok) {
+                if (s && s->audio && !m8live_running(s->audio))
+                    (void)m8live_discard_pending(s->audio);
+                if (dirty && card && !m8_card_read_only(card) && s && s->rt)
+                    (void)m8_card_save(card, s->rt);
+            }
+            return ok ? 0 : -1;
+        }
+        SDL_Delay(2);
+    }
+    return -1;
+}
+#endif
+
 int main(int argc, char **argv) {
     options o;
     int parsed = parse(argc, argv, &o);
     if (parsed) { if (parsed < 0) usage(); return parsed < 0 ? 2 : 0; }
     if (o.host_info) return m8_host_info(stdout);
     if (o.video_probe) return m8_host_video_probe(stdout, o.fullscreen, o.integer_scale, o.vsync);
+#ifdef __ANDROID__
+    char android_card[4096];
+    {
+        const char *env_fw = getenv("M8_FIRMWARE");
+        if (env_fw && env_fw[0]) o.firmware = env_fw;
+        const char *env_data = getenv("M8_DATA_DIR");
+        if (env_data && env_data[0] && !o.card && !o.demo && !o.image) {
+            int cn = snprintf(android_card, sizeof android_card, "%s/card.img", env_data);
+            if (cn > 0 && (size_t)cn < sizeof android_card) o.card = android_card;
+        }
+    }
+#endif
     if (!o.firmware || !o.firmware[0]) {
         const char *env_fw = getenv("M8_FIRMWARE");
         if (env_fw && env_fw[0]) o.firmware = env_fw;
@@ -698,6 +742,9 @@ int main(int argc, char **argv) {
     presentation_context presentation={&settings,&desktop,&ctx};
     latency *l = NULL;
     int rendered = 0, gamepads = 0, result = 1;
+#ifdef __ANDROID__
+    int android_bg_paused = 0;
+#endif
     int smoke_down = 0, smoke_up = 0, smoke_checked = 0;
     unsigned initial_x = 0, initial_y = 0;
     uint64_t renders = 0, renders_base = 0, last_render = 0, last_status = 0, smoke_down_ns = 0;
@@ -1047,8 +1094,33 @@ int main(int argc, char **argv) {
         bool lost_focus = false;
         while (SDL_PollEvent(&event)) {
             if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST) lost_focus = true;
+#ifdef __ANDROID__
+            if (event.type == SDL_EVENT_WILL_ENTER_BACKGROUND) {
+                m8_desktop_release(&keypad, &ctx);
+                if (!android_bg_paused) {
+                    m8_worker_snapshot(worker, &state);
+                    m8_worker_checkpoint(worker);
+                    if (!desktop.awaiting && !desktop.explorer.window &&
+                        android_worker_op_sync(worker, 1, &s, card, state.session_dirty) == 0) {
+                        android_bg_paused = 1;
+                    }
+                }
+                continue;
+            }
+            if (event.type == SDL_EVENT_DID_ENTER_FOREGROUND) {
+                if (android_bg_paused) {
+                    if (android_worker_op_sync(worker, 0, &s, card, 0) == 0)
+                        android_bg_paused = 0;
+                }
+                keypad.dirty = true;
+                continue;
+            }
+            if (event.type == SDL_EVENT_WINDOW_HIDDEN || event.type == SDL_EVENT_WINDOW_MINIMIZED)
+                m8_worker_checkpoint(worker);
+#else
             if(event.type==SDL_EVENT_WINDOW_HIDDEN||event.type==SDL_EVENT_WINDOW_MINIMIZED||
                event.type==SDL_EVENT_WILL_ENTER_BACKGROUND)m8_worker_checkpoint(worker);
+#endif
             if (m8_desktop_session_event(&desktop,&settings,&ctx,&event)) continue;
             if (m8_desktop_event(&settings,&ctx,&event)) continue;
             if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && stats_window &&
@@ -1068,7 +1140,11 @@ int main(int argc, char **argv) {
         }
         if (m8_process_data(&ctx.conf) == DEVICE_FATAL_ERROR) { snprintf(error, sizeof error, "Host input queue full"); goto close; }
         if (drain_display(worker, rendered)) { snprintf(error, sizeof error, "Display decode failed"); goto close; }
+#ifdef __ANDROID__
+        if (rendered && !android_bg_paused && now-last_render >= UINT64_C(1000000000)/o.fps) {
+#else
         if (rendered && now-last_render >= UINT64_C(1000000000)/o.fps) {
+#endif
             if(keypad.dirty)renderer_request_redraw();
             render_screen(&ctx.conf); last_render = now;
             m8_settings_update(&settings,worker,s.audio,&state);

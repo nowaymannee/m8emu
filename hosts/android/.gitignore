@@ -1,0 +1,17 @@
+# Local machine paths (SDK, NDK, CMake)
+local.properties
+
+# Gradle & build outputs
+.gradle/
+build/
+app/build/
+app/.cxx/
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# IDE / OS
+.idea/
+*.iml
+.DS_Store

@@ -30,7 +30,7 @@ static int parse_sample(const char *spec, unsigned *event, uint64_t *period) {
     *period=value;return 0;
 }
 
-#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#if defined(__linux__) && !defined(__ANDROID__) && (defined(__x86_64__) || defined(__aarch64__))
 #include <dirent.h>
 #include <fcntl.h>
 #include <linux/perf_event.h>

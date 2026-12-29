@@ -65,7 +65,9 @@ endif()
 option(M8_NATIVE_DEADLINE_YIELD_DEFAULT "Use qualified native live deadline yielding unless overridden" ON)
 set(m8_native_audio_queue_default 20)
 set(m8_native_poll_default 1)
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND M8_NATIVE_APP_DEFAULT AND
+if(ANDROID)
+  set(m8_native_audio_queue_default 60)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND M8_NATIVE_APP_DEFAULT AND
     CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
   set(m8_native_audio_queue_default 150)
   set(m8_native_poll_default 20)
@@ -124,6 +126,10 @@ add_library(m8c_embedded STATIC ${M8C}/render.c ${M8C}/command.c ${M8C}/input.c
 target_include_directories(m8c_embedded PUBLIC ${M8C})
 target_link_libraries(m8c_embedded PUBLIC SDL3::SDL3)
 target_compile_definitions(m8c_embedded PRIVATE NDEBUG M_PI=3.14159265358979323846)
+if(ANDROID)
+  # third_party/m8c/src/render.c calls SDL_AndroidSendMessage (renamed to SDL_SendAndroidMessage in SDL3).
+  target_compile_definitions(m8c_embedded PRIVATE SDL_ENABLE_OLD_NAMES)
+endif()
 # Adapt only window creation and vsync, without changing the pinned submodule.
 if(MSVC)
   set_source_files_properties(${M8C}/render.c PROPERTIES COMPILE_OPTIONS "/FI${COMMON}/render_platform.h")
@@ -166,63 +172,82 @@ if(M8_LAB_UNICORN)
   set(M8_NATIVE_HOST_SOURCES ${M8_ROOT}/hosts/lab/native_reference.c
       ${M8_ROOT}/hosts/lab/native_boot_reference.c)
 endif()
-add_executable(m8emu main.c demo_card.c metrics.c profiling.c keypad_window.c settings_window.c desktop_events.c desktop_session.c explorer_window.c
+if(ANDROID)
+  set(M8_MIDI_SOURCE ${COMMON}/midi_android.c)
+elseif(APPLE)
+  set(M8_MIDI_SOURCE ${COMMON}/midi_coremidi.c)
+else()
+  set(M8_MIDI_SOURCE ${COMMON}/midi_stub.c)
+endif()
+set(M8_HOST_SOURCES main.c demo_card.c metrics.c profiling.c keypad_window.c settings_window.c desktop_events.c desktop_session.c explorer_window.c
   ${COMMON}/explorer_files.c
   ${M8_TEXT_SOURCES} ${COMMON}/preferences.c ${M8_KEYPAD_SOURCES}
   ${PLATFORM}/pc-profile.c ${PLATFORM}/host-pmu.c
   ${COMMON}/audio.c ${COMMON}/audio_clock_sdl.c ${COMMON}/bridge.c
-  $<$<PLATFORM_ID:Darwin>:${COMMON}/midi_coremidi.c>
-  $<$<NOT:$<PLATFORM_ID:Darwin>>:${COMMON}/midi_stub.c>
+  ${M8_MIDI_SOURCE}
   ${COMMON}/aot.c ${M8_NATIVE_HOST_SOURCES} ${COMMON}/session_script.c
   ${COMMON}/checkpoint.c ${COMMON}/checkpoint-display.c ${M8_ROOT}/hosts/common/display.c
   ${COMMON}/queue.c ${COMMON}/worker.c ${PLATFORM}/thread_policy.c ${COMMON}/handheld.c
   ${STORAGE}/card.c ${PLATFORM}/card_platform_posix.c ${COMMON}/demo.c ${COMMON}/session.c
   ${STORAGE}/media.c ${STORAGE}/fat.c ${COMMON}/session_card.c ${PLATFORM}/media_platform_posix.c ${COMMON}/render_platform.c ${COMMON}/host_probe.c)
-add_custom_command(TARGET m8emu POST_BUILD
-  COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:m8emu>/licenses"
-  COMMAND ${CMAKE_COMMAND} -E copy_if_different "${COMMON}/fonts/OFL.txt"
-    "$<TARGET_FILE_DIR:m8emu>/licenses/JetBrains-Mono-OFL.txt")
+if(ANDROID)
+  add_library(main SHARED ${M8_HOST_SOURCES})
+  set(M8_APP_TARGET main)
+else()
+  add_executable(m8emu ${M8_HOST_SOURCES})
+  set(M8_APP_TARGET m8emu)
+  add_custom_command(TARGET m8emu POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:m8emu>/licenses"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${COMMON}/fonts/OFL.txt"
+      "$<TARGET_FILE_DIR:m8emu>/licenses/JetBrains-Mono-OFL.txt")
+endif()
 
-target_include_directories(m8emu PRIVATE ${COMMON} ${M8RT}/third_party ${PLATFORM})
-target_compile_definitions(m8emu PRIVATE M8EMU_LAB_REFERENCE=$<BOOL:${M8_LAB_UNICORN}>
+target_include_directories(${M8_APP_TARGET} PRIVATE ${COMMON} ${M8RT}/third_party ${PLATFORM})
+target_compile_definitions(${M8_APP_TARGET} PRIVATE M8EMU_LAB_REFERENCE=$<BOOL:${M8_LAB_UNICORN}>
   M8_NATIVE_APP_DEFAULT=$<BOOL:${M8_NATIVE_APP_DEFAULT}>
   M8_NATIVE_BOOT_DEFAULT=$<BOOL:${M8_NATIVE_BOOT_DEFAULT}>
   M8_NATIVE_DEADLINE_YIELD_DEFAULT=$<BOOL:${M8_NATIVE_DEADLINE_YIELD_DEFAULT}>
   M8_NATIVE_AUDIO_QUEUE_MS=${M8_NATIVE_AUDIO_QUEUE_MS} M8_NATIVE_POLL_MS=${M8_NATIVE_POLL_MS})
 if(M8_LAB_UNICORN)
-  set_target_properties(m8emu PROPERTIES OUTPUT_NAME m8emu-reference)
+  set_target_properties(${M8_APP_TARGET} PROPERTIES OUTPUT_NAME m8emu-reference)
 endif()
-target_link_libraries(m8emu PRIVATE m8c_embedded ${M8_RUNTIME_TARGET} SDL3::SDL3)
-if(UNIX)
-  target_link_libraries(m8emu PRIVATE m ${CMAKE_DL_LIBS})
+target_link_libraries(${M8_APP_TARGET} PRIVATE m8c_embedded ${M8_RUNTIME_TARGET} SDL3::SDL3)
+if(ANDROID)
+  target_link_libraries(${M8_APP_TARGET} PRIVATE amidi android log m ${CMAKE_DL_LIBS})
+elseif(UNIX)
+  target_link_libraries(${M8_APP_TARGET} PRIVATE m ${CMAKE_DL_LIBS})
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_link_libraries(m8emu PRIVATE rt)
+    target_link_libraries(${M8_APP_TARGET} PRIVATE rt)
   endif()
 endif()
 if(M8_RUNTIME_ONLY)
-  target_compile_definitions(m8emu PRIVATE M8_DEFAULT_FIRMWARE="" M8_RUNTIME_ONLY=1)
-  set_target_properties(m8emu PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  target_compile_definitions(${M8_APP_TARGET} PRIVATE M8_DEFAULT_FIRMWARE="" M8_RUNTIME_ONLY=1)
+  if(NOT ANDROID)
+    set_target_properties(${M8_APP_TARGET} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  endif()
 else()
   if(NOT M8_FIRMWARE_BIN)
     include("${M8_ROOT}/cmake/M8Firmware.cmake")
     m8emu_prepare_firmware()
   endif()
   set(M8_FIRMWARE "${M8_FIRMWARE_BIN}")
-  target_compile_definitions(m8emu PRIVATE M8_DEFAULT_FIRMWARE="")
-  set_target_properties(m8emu PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
-  add_dependencies(m8emu m8emu-firmware)
-  add_custom_command(TARGET m8emu POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:m8emu>/firmware"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${M8_FIRMWARE_BIN}" "$<TARGET_FILE_DIR:m8emu>/firmware/M8_V6_5_2C_HEADLESS.bin")
+  target_compile_definitions(${M8_APP_TARGET} PRIVATE M8_DEFAULT_FIRMWARE="")
+  if(NOT ANDROID)
+    set_target_properties(${M8_APP_TARGET} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  endif()
+  add_dependencies(${M8_APP_TARGET} m8emu-firmware)
+  add_custom_command(TARGET ${M8_APP_TARGET} POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${M8_APP_TARGET}>/firmware"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${M8_FIRMWARE_BIN}" "$<TARGET_FILE_DIR:${M8_APP_TARGET}>/firmware/M8_V6_5_2C_HEADLESS.bin")
 endif()
-if(M8_PORTABLE_BUNDLE)
+if(M8_PORTABLE_BUNDLE AND NOT ANDROID)
   set(m8_app_rpath "$ORIGIN/lib")
   if(APPLE)
     set(m8_app_rpath "@executable_path/lib")
   endif()
-  set_target_properties(m8emu PROPERTIES BUILD_WITH_INSTALL_RPATH ON INSTALL_RPATH "${m8_app_rpath}")
+  set_target_properties(${M8_APP_TARGET} PROPERTIES BUILD_WITH_INSTALL_RPATH ON INSTALL_RPATH "${m8_app_rpath}")
 endif()
-if(EXISTS "${M8_ROOT}/benchmark")
+if(EXISTS "${M8_ROOT}/benchmark" AND NOT ANDROID)
   add_custom_target(m8-native DEPENDS m8emu)
   add_custom_command(TARGET m8emu POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E rm -f "${CMAKE_BINARY_DIR}/m8-native"
@@ -231,15 +256,17 @@ if(EXISTS "${M8_ROOT}/benchmark")
     COMMAND ${CMAKE_COMMAND} -E rm -f "${CMAKE_BINARY_DIR}/hosts/sdl/m8-native"
     COMMAND ${CMAKE_COMMAND} -E create_symlink "$<TARGET_FILE:m8emu>" "${CMAKE_BINARY_DIR}/hosts/sdl/m8-native")
 endif()
-set_target_properties(m8emu PROPERTIES BUILD_RPATH_USE_ORIGIN ON)
+if(NOT ANDROID)
+  set_target_properties(${M8_APP_TARGET} PROPERTIES BUILD_RPATH_USE_ORIGIN ON)
+endif()
 # The cross-built bundle places SDL3 and the imported runtime beside each other.
 # The engine's existing relative runtime path is preserved by the bundle layout.
-if(CMAKE_CROSSCOMPILING AND M8_RUNTIME_LIBRARY AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  set_target_properties(m8emu PROPERTIES
+if(CMAKE_CROSSCOMPILING AND M8_RUNTIME_LIBRARY AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID)
+  set_target_properties(${M8_APP_TARGET} PROPERTIES
     BUILD_WITH_INSTALL_RPATH ON INSTALL_RPATH "$ORIGIN/lib")
   if(UNIX AND M8_UNICORN_LIBRARY)
     get_filename_component(m8_engine_dir "${M8_UNICORN_LIBRARY}" DIRECTORY)
-    target_link_options(m8emu PRIVATE "LINKER:-rpath-link,${m8_engine_dir}")
+    target_link_options(${M8_APP_TARGET} PRIVATE "LINKER:-rpath-link,${m8_engine_dir}")
   endif()
 endif()
 if(M8_LAB_UNICORN AND EXISTS "${M8_HOST_TEST_DIR}/test_aot_pcm.c")
@@ -254,14 +281,16 @@ endif()
 set_target_properties(m8-aot-check PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF BUILD_RPATH_USE_ORIGIN ON)
 endif()
 if(NOT MSVC)
-  target_compile_options(m8emu PRIVATE -Wall -Wextra -Werror)
+  target_compile_options(${M8_APP_TARGET} PRIVATE -Wall -Wextra -Werror)
 endif()
-set_target_properties(m8emu m8c_embedded PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
-set_target_properties(m8emu PROPERTIES BUILD_RPATH_USE_ORIGIN ON)
-add_custom_command(TARGET m8emu POST_BUILD
-  COMMAND ${CMAKE_COMMAND} -E copy_if_different
-    "${M8_ROOT}/third_party/m8c/gamecontrollerdb.txt"
-    "$<TARGET_FILE_DIR:m8emu>/gamecontrollerdb.txt")
+set_target_properties(${M8_APP_TARGET} m8c_embedded PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+if(NOT ANDROID)
+  set_target_properties(${M8_APP_TARGET} PROPERTIES BUILD_RPATH_USE_ORIGIN ON)
+  add_custom_command(TARGET ${M8_APP_TARGET} POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+      "${M8_ROOT}/third_party/m8c/gamecontrollerdb.txt"
+      "$<TARGET_FILE_DIR:${M8_APP_TARGET}>/gamecontrollerdb.txt")
+endif()
 if(BUILD_TESTING AND EXISTS "${M8_HOST_TEST_DIR}/test_queue.c")
 foreach(variant IN ITEMS good bad_step bad_region)
   add_library(native_policy_${variant} SHARED ${M8_HOST_TEST_DIR}/test_native_policy_library.c)

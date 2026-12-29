@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">M8Emu</string>
+    <string name="firmware_dialog_title">Select M8 Firmware</string>
+    <string name="firmware_dialog_message">Choose your M8 Headless firmware file (.hex or .bin). It will be copied into app-private storage so you only need to select it once.</string>
+    <string name="firmware_dialog_select">Choose File</string>
+    <string name="firmware_dialog_quit">Quit</string>
+    <string name="firmware_error_title">Firmware Error</string>
+    <string name="firmware_error_message">Could not load the selected firmware file: %1$s</string>
+</resources>
