@@ -10,6 +10,21 @@ endif()
 add_test(NAME fat_unit COMMAND test_fat)
 set_tests_properties(fat_unit PROPERTIES TIMEOUT 30)
 
+if(UNIX)
+    add_executable(test_vvfat
+        test_vvfat.c
+        ${CMAKE_SOURCE_DIR}/core/storage/vvfat.c
+        ${CMAKE_SOURCE_DIR}/core/storage/fat.c
+    )
+    target_include_directories(test_vvfat PRIVATE ${CMAKE_SOURCE_DIR}/core/storage)
+    set_target_properties(test_vvfat PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+    if(NOT MSVC)
+        target_compile_options(test_vvfat PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+    endif()
+    add_test(NAME vvfat_unit COMMAND test_vvfat)
+    set_tests_properties(vvfat_unit PROPERTIES TIMEOUT 60)
+endif()
+
 add_executable(test_queue
     test_queue.c
     ${CMAKE_SOURCE_DIR}/hosts/sdl/common/queue.c
@@ -32,7 +47,7 @@ if(TARGET SDL3::SDL3)
         ${CMAKE_SOURCE_DIR}/hosts/sdl/common
         ${CMAKE_SOURCE_DIR}/core/platform
     )
-    target_link_libraries(test_audio PRIVATE SDL3::SDL3)
+    target_link_libraries(test_audio PRIVATE SDL3::SDL3 m)
     set_target_properties(test_audio PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
     if(NOT MSVC)
         target_compile_options(test_audio PRIVATE -Wall -Wextra -Werror -UNDEBUG)

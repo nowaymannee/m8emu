@@ -299,6 +299,7 @@ add_library(m8rt
     ${M8RT_SOURCE_DIR}/mmio.c
     ${M8RT_SOURCE_DIR}/usb.c
     ${M8RT_STORAGE_DIR}/storage.c
+    ${M8RT_STORAGE_DIR}/vvfat.c
     ${M8RT_SOURCE_DIR}/audio.c
     ${M8RT_SOURCE_DIR}/audit.c
     ${M8RT_SOURCE_DIR}/watchdog.c

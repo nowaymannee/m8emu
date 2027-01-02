@@ -49,4 +49,17 @@ void m8live_set_metering(m8live_audio *a, int enabled);
  * destination capacity. The producer must not write until the copy returns. */
 size_t m8live_copy_pending(m8live_audio *,void *,size_t);
 
+/* Portable 4-point Hermite cubic stereo resampler (S16LE -> F32LE). */
+typedef struct m8live_resampler {
+    int16_t hist[4][2];
+    uint64_t phase; /* 32.32 fixed-point */
+    uint64_t step;  /* ((uint64_t)in_rate << 32) / out_rate */
+    int primed;
+} m8live_resampler;
+
+void   m8live_resampler_init(m8live_resampler *r, uint32_t in_rate, uint32_t out_rate);
+size_t m8live_resampler_needed(const m8live_resampler *r, size_t out_frames);
+void   m8live_resampler_process(m8live_resampler *r, const int16_t *in_stereo,
+                                size_t in_frames, float *out_stereo, size_t out_frames);
+
 #endif

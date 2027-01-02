@@ -1,5 +1,6 @@
 #include "audio.h"
 #include <assert.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -83,6 +84,79 @@ int main(void) {
     assert(m8live_get(a, 18) == 8); /* 4 stereo frames = 8 samples */
 
     m8live_destroy(a);
+
+    /* Resampler 1:1 passthrough (44100 -> 44100). */
+    {
+        m8live_resampler r;
+        m8live_resampler_init(&r, 44100, 44100);
+        int16_t src[64 * 2];
+        float dst[64 * 2];
+        for (size_t i = 0; i < 64; i++) {
+            src[i * 2] = (int16_t)((int)i * 100 - 3200);
+            src[i * 2 + 1] = (int16_t)(-((int)i * 100 - 3200));
+        }
+        assert(m8live_resampler_needed(&r, 64) == 64);
+        m8live_resampler_process(&r, src, 64, dst, 64);
+        for (size_t i = 0; i < 64; i++) {
+            float ex_l = (float)src[i * 2] * (1.0f / 32768.0f);
+            float ex_r = (float)src[i * 2 + 1] * (1.0f / 32768.0f);
+            assert(fabsf(dst[i * 2] - ex_l) < 1e-7f);
+            assert(fabsf(dst[i * 2 + 1] - ex_r) < 1e-7f);
+        }
+    }
+
+    /* Resampler 44100 -> 48000 DC preservation. */
+    {
+        m8live_resampler r;
+        m8live_resampler_init(&r, 44100, 48000);
+        int16_t src[512 * 2];
+        float dst[512 * 2];
+        for (size_t i = 0; i < 512; i++) { src[i * 2] = 16384; src[i * 2 + 1] = -16384; }
+        size_t need = m8live_resampler_needed(&r, 256);
+        m8live_resampler_process(&r, src, need, dst, 256);
+        for (size_t i = 0; i < 256; i++) {
+            assert(fabsf(dst[i * 2] - 0.5f) < 1e-4f);
+            assert(fabsf(dst[i * 2 + 1] + 0.5f) < 1e-4f);
+        }
+    }
+
+    /* Resampler 44100 -> 48000 1 kHz sine accuracy & continuity across uneven chunks. */
+    {
+        m8live_resampler r;
+        m8live_resampler_init(&r, 44100, 48000);
+        const double freq = 1000.0;
+        const double pi2 = 6.28318530717958647692;
+        const size_t chunks[3] = { 256, 192, 512 };
+        size_t in_idx = 0, out_idx = 0;
+        int16_t src[1024 * 2];
+        float dst[1024 * 2];
+        double max_err = 0.0;
+        for (int c = 0; c < 3; c++) {
+            size_t out_n = chunks[c];
+            size_t need = m8live_resampler_needed(&r, out_n);
+            for (size_t i = 0; i < need; i++) {
+                double s = 0.5 * sin(pi2 * freq * (double)(in_idx + i) / 44100.0);
+                src[i * 2] = (int16_t)lrint(s * 32767.0);
+                src[i * 2 + 1] = (int16_t)lrint(-s * 32767.0);
+            }
+            in_idx += need;
+            m8live_resampler_process(&r, src, need, dst, out_n);
+            for (size_t i = 0; i < out_n; i++) {
+                assert(isfinite(dst[i * 2]) && isfinite(dst[i * 2 + 1]));
+                assert(dst[i * 2] >= -1.0f && dst[i * 2] <= 1.0f);
+                /* After initial 4-sample filter group delay (hist[1] is 2 samples behind hist[3]). */
+                if (out_idx + i >= 8) {
+                    double t = (double)(out_idx + i) / 48000.0 - 3.0 / 44100.0;
+                    double ref = 0.5 * sin(pi2 * freq * t);
+                    double err = fabs((double)dst[i * 2] - ref);
+                    if (err > max_err) max_err = err;
+                }
+            }
+            out_idx += out_n;
+        }
+        assert(max_err < 0.02);
+    }
+
     puts("test_audio: ok");
     return 0;
 }

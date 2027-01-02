@@ -1,5 +1,6 @@
 #include "internal.h"
 #include "storage.h"
+#include "vvfat.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
@@ -70,6 +71,7 @@ struct m8rt_sd {
     FILE *private_file;
     bool direct_io;
     int direct_fd;
+    m8_vvfat *vvfat;
     sd_cache_slot *cache;
     sd_controller controller[SD_CONTROLLERS];
     uint64_t pio_words, started, completed, cancelled, errors, pending, bytes_accepted, image_revision;
@@ -262,6 +264,10 @@ static void complete_cmd6_dma(m8rt *rt, uint32_t base, uint32_t arg)
 static void direct_read(m8rt_sd *sd, size_t offset, uint8_t *dst, size_t n)
 {
     if (!n || !sd->image_size) return;
+    if (sd->vvfat) {
+        m8_vvfat_read(sd->vvfat, offset, dst, n);
+        return;
+    }
     offset %= sd->image_size;
     while (n) {
         uint64_t block_idx = (uint64_t)(offset >> SD_CACHE_SHIFT);
@@ -300,6 +306,10 @@ static void direct_read(m8rt_sd *sd, size_t offset, uint8_t *dst, size_t n)
 static void direct_write(m8rt_sd *sd, size_t offset, const uint8_t *src, size_t n)
 {
     if (!n || !sd->image_size) return;
+    if (sd->vvfat) {
+        m8_vvfat_write(sd->vvfat, offset, src, n);
+        return;
+    }
     offset %= sd->image_size;
     while (n) {
         size_t chunk = sd->image_size - offset;
@@ -480,7 +490,22 @@ int m8rt_sd_init(m8rt *rt, const char *path)
     rt->sd = sd;
     if (path) {
         struct stat st;
-        if (stat(path, &st) != 0 || st.st_size <= 0 || (uintmax_t)st.st_size > SIZE_MAX) {
+        if (stat(path, &st) != 0) {
+            m8rt_sd_destroy(rt);
+            return -1;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            m8_vvfat *vv = m8_vvfat_open(path, 0, 0);
+            if (!vv) {
+                m8rt_sd_destroy(rt);
+                return -1;
+            }
+            sd->vvfat = vv;
+            sd->direct_io = true;
+            sd->image_size = m8_vvfat_size(vv);
+            return 0;
+        }
+        if (st.st_size <= 0 || (uintmax_t)st.st_size > SIZE_MAX) {
             m8rt_sd_destroy(rt);
             return -1;
         }
@@ -534,6 +559,11 @@ int m8rt_sd_init(m8rt *rt, const char *path)
 void m8rt_sd_destroy(m8rt *rt)
 {
     if (!rt->sd) return;
+    if (rt->sd->vvfat) {
+        (void)m8_vvfat_sync(rt->sd->vvfat);
+        m8_vvfat_close(rt->sd->vvfat);
+        rt->sd->vvfat = NULL;
+    }
     if (rt->sd->direct_io) {
         if (rt->sd->direct_fd >= 0) {
             (void)fsync(rt->sd->direct_fd);
@@ -743,6 +773,11 @@ int m8rt_sd_replace_image(m8rt *rt, const void *data, size_t n)
     uint64_t *stamps=malloc(pages*sizeof *stamps);
     if(!stamps){free(replacement);return -1;}
     for(size_t i=0;i<pages;i++)stamps[i]=rt->sd->image_revision+1;
+    if (rt->sd->vvfat) {
+        (void)m8_vvfat_sync(rt->sd->vvfat);
+        m8_vvfat_close(rt->sd->vvfat);
+        rt->sd->vvfat = NULL;
+    }
     if (rt->sd->direct_io) {
         if (rt->sd->direct_fd >= 0) {
             (void)fsync(rt->sd->direct_fd);
@@ -795,6 +830,9 @@ int m8rt_sd_flush(m8rt *rt)
 {
     if (!rt || !rt->sd || rt->in_emu) return -1;
     m8rt_sd *sd = rt->sd;
+    if (sd->vvfat) {
+        return m8_vvfat_sync(sd->vvfat);
+    }
     if (sd->direct_io) {
         if (sd->direct_fd >= 0 && fsync(sd->direct_fd)) {
 #ifdef __ANDROID__

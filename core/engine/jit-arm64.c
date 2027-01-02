@@ -119,9 +119,20 @@ void m8_jit_get_stats(const m8_jit *jit, m8_jit_stats *out) {
 #define M8_JIT_MMIO_SLOTS     1024u
 #define M8_JIT_MAX_PENDING    4096u
 #define M8_JIT_CTX_PENDING    8u
-#define M8_JIT_VC_SLOTS       16u
+#define M8_JIT_PINNED_S       20u
 
 #define M8_JIT_EXIT_INTERNAL_MISS 2
+
+/* Cross-block pinned single-precision VFP register map:
+ *   guest s0..s15  -> host s16..s31
+ *   guest s16..s19 -> host s4..s7
+ *   guest s20..s31 -> memory (cpu->s[20..31])
+ * Host s0..s2/d0..d2 are scratch; d8..d15 are untouched. */
+static inline int jit_pinned_s_host(unsigned r) {
+    if (r < 16u) return (int)(16u + r);
+    if (r < 20u) return (int)(4u + (r - 16u));
+    return -1;
+}
 
 /* Register aliases */
 enum {
@@ -652,19 +663,17 @@ static inline void e_ldr_s_uimm(jit_buf *b, unsigned sd, unsigned rn, uint32_t b
 static inline void e_str_s_uimm(jit_buf *b, unsigned sd, unsigned rn, uint32_t byte_off) {
     emit(b, 0xbd000000u | (((byte_off >> 2) & 0xfffu) << 10) | (rn << 5) | sd);
 }
+static inline void e_ldp_s(jit_buf *b, unsigned st1, unsigned st2, unsigned rn, int32_t byte_off) {
+    emit(b, 0x2d400000u | (((uint32_t)(byte_off >> 2) & 0x7fu) << 15) | (st2 << 10) | (rn << 5) | st1);
+}
+static inline void e_stp_s(jit_buf *b, unsigned st1, unsigned st2, unsigned rn, int32_t byte_off) {
+    emit(b, 0x2d000000u | (((uint32_t)(byte_off >> 2) & 0x7fu) << 15) | (st2 << 10) | (rn << 5) | st1);
+}
 static inline void e_ldur_d(jit_buf *b, unsigned dd, unsigned rn, int32_t byte_off) {
     emit(b, 0xfc400000u | (((uint32_t)byte_off & 0x1ffu) << 12) | (rn << 5) | dd);
 }
 static inline void e_stur_d(jit_buf *b, unsigned dd, unsigned rn, int32_t byte_off) {
     emit(b, 0xfc000000u | (((uint32_t)byte_off & 0x1ffu) << 12) | (rn << 5) | dd);
-}
-static inline void e_fp_load(jit_buf *b, int dp, unsigned dst, unsigned rn, uint32_t off) {
-    if (dp) e_ldur_d(b, dst, rn, (int32_t)off);
-    else e_ldr_s_uimm(b, dst, rn, off);
-}
-static inline void e_fp_store(jit_buf *b, int dp, unsigned src, unsigned rn, uint32_t off) {
-    if (dp) e_stur_d(b, src, rn, (int32_t)off);
-    else e_str_s_uimm(b, src, rn, off);
 }
 static inline void e_fmov_d_x(jit_buf *b, unsigned dd, unsigned xn) { emit(b, 0x9e670000u | (xn << 5) | dd); }
 static inline void e_fmov_w_s(jit_buf *b, unsigned wd, unsigned sn) { emit(b, 0x1e260000u | (sn << 5) | wd); }
@@ -824,12 +833,26 @@ static int jit_build_trampolines(m8_jit *jit) {
     for (unsigned r = 0; r < 15; r++) {
         e_ldr_uimm(&b, 2, r, REG_CPU, OFF_CPU_R(r));
     }
+    /* Load pinned guest s0..s15 -> s16..s31, s16..s19 -> s4..s7 */
+    for (unsigned i = 0; i < 16u; i += 2u) {
+        e_ldp_s(&b, 16u + i, 17u + i, REG_CPU, (int32_t)OFF_CPU_S(i));
+    }
+    for (unsigned i = 0; i < 4u; i += 2u) {
+        e_ldp_s(&b, 4u + i, 5u + i, REG_CPU, (int32_t)OFF_CPU_S(16u + i));
+    }
     e_br(&b, REG_X15);
 
     /* Common exit epilogue: w17 = exit code, w15 = exit PC */
     uint32_t exit_common = buf_off(&b);
     for (unsigned r = 0; r < 15; r++) {
         e_str_uimm(&b, 2, r, REG_CPU, OFF_CPU_R(r));
+    }
+    /* Store pinned guest s0..s19 back to cpu->s */
+    for (unsigned i = 0; i < 16u; i += 2u) {
+        e_stp_s(&b, 16u + i, 17u + i, REG_CPU, (int32_t)OFF_CPU_S(i));
+    }
+    for (unsigned i = 0; i < 4u; i += 2u) {
+        e_stp_s(&b, 4u + i, 5u + i, REG_CPU, (int32_t)OFF_CPU_S(16u + i));
     }
     e_str_uimm(&b, 2, REG_X15, REG_CPU, OFF_CPU_R(15));
     emit_sync_sp(&b);
@@ -1085,13 +1108,6 @@ typedef struct jit_ctx {
     uint32_t nfaults;
     int fpca_checked;
     int use_tail;
-    /* Block-local single-precision VFP cache (host s16..s31) */
-    int vc_on;
-    uint32_t vc_pin;
-    unsigned vc_next;
-    int8_t vc_slot_of[32];
-    int8_t vc_guest_of[M8_JIT_VC_SLOTS];
-    uint8_t vc_dirty[M8_JIT_VC_SLOTS];
     /* Direct-branch link slots awaiting their target's compilation */
     uint32_t npend;
     struct { uint32_t target_pc, patch_off; } pend[M8_JIT_CTX_PENDING];
@@ -2566,144 +2582,55 @@ static void emit_thumb16(jit_ctx *ctx, const jit_insn *in, uint32_t prefix) {
 }
 
 /* --------------------------------------------------------------------------
- * Block-local single-precision VFP register cache (host s16..s31)
- *
- * Compile-time map guest s[r] -> host slot. Values are loaded lazily on read;
- * writes stay in the host register (dirty) until flushed. All cache code is
- * emitted on straight-line paths only (never inside IT members).
+ * Cross-block pinned single-precision VFP helpers (s0..s19 in host regs)
  * -------------------------------------------------------------------------- */
-#define VC_HOST(slot) (16u + (unsigned)(slot))
-
-static void vc_reset(jit_ctx *ctx) {
-    memset(ctx->vc_slot_of, -1, sizeof(ctx->vc_slot_of));
-    memset(ctx->vc_guest_of, -1, sizeof(ctx->vc_guest_of));
-    memset(ctx->vc_dirty, 0, sizeof(ctx->vc_dirty));
-    ctx->vc_pin = 0;
-    ctx->vc_next = 0;
-    ctx->vc_on = 1;
-}
-
-/* Write back every dirty slot to cpu->s (slots stay cached, now clean). */
-static void vc_flush(jit_ctx *ctx) {
-    for (unsigned slot = 0; slot < M8_JIT_VC_SLOTS; slot++) {
-        if (!ctx->vc_dirty[slot]) continue;
-        e_str_s_uimm(&ctx->b, VC_HOST(slot), REG_CPU,
-                     OFF_CPU_S((unsigned)ctx->vc_guest_of[slot]));
-        ctx->vc_dirty[slot] = 0;
+static unsigned vf_src(jit_ctx *ctx, int dp, unsigned scratch, unsigned idx) {
+    if (!dp) {
+        int h = jit_pinned_s_host(idx);
+        if (h >= 0) return (unsigned)h;
+        e_ldr_s_uimm(&ctx->b, scratch, REG_CPU, OFF_CPU_S(idx));
+        return scratch;
     }
-}
-
-/* Forget the cached copy of s[r]; the caller has made memory authoritative. */
-static void vc_drop(jit_ctx *ctx, unsigned r) {
-    if (r >= 32u || ctx->vc_slot_of[r] < 0) return;
-    unsigned slot = (unsigned)ctx->vc_slot_of[r];
-    ctx->vc_slot_of[r] = -1;
-    ctx->vc_guest_of[slot] = -1;
-    ctx->vc_dirty[slot] = 0;
-    ctx->vc_pin &= ~(1u << slot);
-}
-
-/* Callers flush first: dropping never discards a dirty value. */
-static void vc_drop_all(jit_ctx *ctx) {
-    for (unsigned r = 0; r < 32u; r++) vc_drop(ctx, r);
-}
-
-static unsigned vc_alloc(jit_ctx *ctx) {
-    for (unsigned slot = 0; slot < M8_JIT_VC_SLOTS; slot++) {
-        if (ctx->vc_guest_of[slot] < 0) return slot;
+    if (idx < M8_JIT_PINNED_S) {
+        e_stp_s(&ctx->b, (unsigned)jit_pinned_s_host(idx),
+                (unsigned)jit_pinned_s_host(idx + 1u), REG_CPU, (int32_t)OFF_CPU_S(idx));
     }
-    for (unsigned k = 0; k < M8_JIT_VC_SLOTS; k++) {
-        unsigned slot = (ctx->vc_next + k) & (M8_JIT_VC_SLOTS - 1u);
-        if (ctx->vc_pin & (1u << slot)) continue;
-        unsigned g = (unsigned)ctx->vc_guest_of[slot];
-        if (ctx->vc_dirty[slot]) {
-            e_str_s_uimm(&ctx->b, VC_HOST(slot), REG_CPU, OFF_CPU_S(g));
-        }
-        vc_drop(ctx, g);
-        ctx->vc_next = (slot + 1u) & (M8_JIT_VC_SLOTS - 1u);
-        return slot;
-    }
-    /* Unreachable: at most 4 slots are pinned by one instruction. */
-    ctx->b.overflow = 1;
-    return 0;
-}
-
-static unsigned vc_map(jit_ctx *ctx, unsigned r, int load) {
-    if (ctx->vc_slot_of[r] >= 0) {
-        unsigned slot = (unsigned)ctx->vc_slot_of[r];
-        ctx->vc_pin |= 1u << slot;
-        return slot;
-    }
-    unsigned slot = vc_alloc(ctx);
-    if (load) e_ldr_s_uimm(&ctx->b, VC_HOST(slot), REG_CPU, OFF_CPU_S(r));
-    ctx->vc_slot_of[r] = (int8_t)slot;
-    ctx->vc_guest_of[slot] = (int8_t)r;
-    ctx->vc_dirty[slot] = 0;
-    ctx->vc_pin |= 1u << slot;
-    return slot;
-}
-
-/* Host s-register holding guest s[r] (loaded on first use). */
-static unsigned vc_read(jit_ctx *ctx, unsigned r) {
-    return VC_HOST(vc_map(ctx, r, 1));
-}
-
-/* Host s-register to receive a new value of guest s[r]; the emitted op that
- * follows must write it unconditionally. */
-static unsigned vc_def(jit_ctx *ctx, unsigned r) {
-    unsigned slot = vc_map(ctx, r, 0);
-    ctx->vc_dirty[slot] = 1;
-    return VC_HOST(slot);
-}
-
-/* Operand helpers. `vc` selects cached single-precision access; otherwise
- * cpu->s memory is used (flushed beforehand) and cached copies of written
- * words are dropped. Indices are single-precision word indices. */
-static unsigned vf_src(jit_ctx *ctx, int vc, int dp, unsigned scratch, unsigned idx) {
-    if (vc && !dp) return vc_read(ctx, idx);
-    e_fp_load(&ctx->b, dp, scratch, REG_CPU, OFF_CPU_S(idx));
+    e_ldur_d(&ctx->b, scratch, REG_CPU, (int32_t)OFF_CPU_S(idx));
     return scratch;
 }
-static unsigned vf_dst(jit_ctx *ctx, int vc, int dp, unsigned scratch, unsigned idx) {
-    if (vc && !dp) return vc_def(ctx, idx);
+static unsigned vf_dst(jit_ctx *ctx, int dp, unsigned scratch, unsigned idx) {
+    (void)ctx;
+    if (!dp) {
+        int h = jit_pinned_s_host(idx);
+        if (h >= 0) return (unsigned)h;
+    }
     return scratch;
 }
-static void vf_commit(jit_ctx *ctx, int vc, int dp, unsigned host, unsigned idx) {
-    if (vc && !dp) return;
-    e_fp_store(&ctx->b, dp, host, REG_CPU, OFF_CPU_S(idx));
-    vc_drop(ctx, idx);
-    if (dp) vc_drop(ctx, idx + 1u);
+static void vf_commit(jit_ctx *ctx, int dp, unsigned host, unsigned idx) {
+    if (!dp) {
+        if (jit_pinned_s_host(idx) < 0)
+            e_str_s_uimm(&ctx->b, host, REG_CPU, OFF_CPU_S(idx));
+        return;
+    }
+    e_stur_d(&ctx->b, host, REG_CPU, (int32_t)OFF_CPU_S(idx));
+    if (idx < M8_JIT_PINNED_S) {
+        e_ldp_s(&ctx->b, (unsigned)jit_pinned_s_host(idx),
+                (unsigned)jit_pinned_s_host(idx + 1u), REG_CPU, (int32_t)OFF_CPU_S(idx));
+    }
 }
-static void vf_read_gpr(jit_ctx *ctx, int vc, unsigned rt, unsigned idx) {
-    if (vc) e_fmov_w_s(&ctx->b, rt, vc_read(ctx, idx));
+static void vf_read_gpr(jit_ctx *ctx, unsigned rt, unsigned idx) {
+    int h = jit_pinned_s_host(idx);
+    if (h >= 0) e_fmov_w_s(&ctx->b, rt, (unsigned)h);
     else e_ldr_uimm(&ctx->b, 2, rt, REG_CPU, OFF_CPU_S(idx));
 }
-static void vf_write_gpr(jit_ctx *ctx, int vc, unsigned idx, unsigned rt) {
-    if (vc) {
-        e_fmov_s_w(&ctx->b, vc_def(ctx, idx), rt);
-    } else {
-        e_str_uimm(&ctx->b, 2, rt, REG_CPU, OFF_CPU_S(idx));
-        vc_drop(ctx, idx);
-    }
-}
-
-static int jit_is_vfp_word(uint32_t w) {
-    return (((w >> 24) & 0xfeu) == 0xecu || (w >> 24) == 0xeeu || (w >> 24) == 0xfeu) &&
-           (((w >> 8) & 15u) == 10u || ((w >> 8) & 15u) == 11u);
-}
-
-/* Whether emitting `in` now may record a bail site (exit before effects). */
-static int jit_insn_may_bail(const jit_ctx *ctx, const jit_insn *in) {
-    if (!in->can_bail) return 0;
-    if (in->width != 4u || !jit_is_vfp_word(in->w)) return 1;
-    if (!ctx->fpca_checked) return 1; /* FPCA gate */
-    uint32_t w = in->w;
-    if ((w & 0xffe00fd0u) == 0xec400a10u || (w & 0xffe00fd0u) == 0xec400b10u) return 0;
-    return (w >> 24) == 0xecu || (w >> 24) == 0xedu; /* VLDR/VSTR/VLDM/VSTM bounds */
+static void vf_write_gpr(jit_ctx *ctx, unsigned idx, unsigned rt) {
+    int h = jit_pinned_s_host(idx);
+    if (h >= 0) e_fmov_s_w(&ctx->b, (unsigned)h, rt);
+    else e_str_uimm(&ctx->b, 2, rt, REG_CPU, OFF_CPU_S(idx));
 }
 
 /* --------------------------------------------------------------------------
- * VFP Emitter (s[0..31] in cpu->s, gated on arch->control & 4)
+ * VFP Emitter (s0..s19 pinned in host regs, s20..s31 in cpu->s; gated on FPCA)
  * -------------------------------------------------------------------------- */
 static unsigned vfp_reg(uint32_t w, int dp, unsigned which) {
     unsigned d = (w >> 12) & 15u, n = (w >> 16) & 15u, m = w & 15u;
@@ -2717,9 +2644,6 @@ static void emit_vfp(jit_ctx *ctx, const jit_insn *in, uint32_t prefix) {
     uint32_t w = in->w;
     int dp = ((w >> 8) & 15u) == 11u;
     unsigned d = vfp_reg(w, dp, 0), n = vfp_reg(w, dp, 1), m = vfp_reg(w, dp, 2);
-    /* Word-access cache eligibility (straight-line, outside IT). */
-    int vcw = ctx->vc_on && !in->itstate;
-    ctx->vc_pin = 0;
 
     /* Gate ALL VFP instructions on arch->control & 4 (FPCA).
      * Once verified unconditionally (outside IT), skip for the rest of the
@@ -2756,27 +2680,27 @@ static void emit_vfp(jit_ctx *ctx, const jit_insn *in, uint32_t prefix) {
     /* VMOV S <-> R */
     if ((w & 0xffe00f7fu) == 0xee000a10u) {
         unsigned s = ((w >> 16) & 15u) * 2u + ((w >> 7) & 1u), rt = (w >> 12) & 15u;
-        if (w & (1u << 20)) vf_read_gpr(ctx, vcw, rt, s);
-        else vf_write_gpr(ctx, vcw, s, rt);
+        if (w & (1u << 20)) vf_read_gpr(ctx, rt, s);
+        else vf_write_gpr(ctx, s, rt);
         return;
     }
     /* VMOV D[i] <-> R */
     if ((w & 0xffc00f7fu) == 0xee000b10u) {
         unsigned dn = ((w >> 16) & 15u) | ((w >> 3) & 16u), rt = (w >> 12) & 15u;
         unsigned idx = dn * 2u + ((w >> 21) & 1u);
-        if (w & (1u << 20)) vf_read_gpr(ctx, vcw, rt, idx);
-        else vf_write_gpr(ctx, vcw, idx, rt);
+        if (w & (1u << 20)) vf_read_gpr(ctx, rt, idx);
+        else vf_write_gpr(ctx, idx, rt);
         return;
     }
     /* VMOV 2xR <-> 2xS / D */
     if ((w & 0xffe00fd0u) == 0xec400a10u || (w & 0xffe00fd0u) == 0xec400b10u) {
         unsigned rt = (w >> 12) & 15u, rt2 = (w >> 16) & 15u, idx = dp ? m * 2u : m;
         if (w & (1u << 20)) {
-            vf_read_gpr(ctx, vcw, rt, idx);
-            vf_read_gpr(ctx, vcw, rt2, idx + 1u);
+            vf_read_gpr(ctx, rt, idx);
+            vf_read_gpr(ctx, rt2, idx + 1u);
         } else {
-            vf_write_gpr(ctx, vcw, idx, rt);
-            vf_write_gpr(ctx, vcw, idx + 1u, rt2);
+            vf_write_gpr(ctx, idx, rt);
+            vf_write_gpr(ctx, idx + 1u, rt2);
         }
         return;
     }
@@ -2785,10 +2709,8 @@ static void emit_vfp(jit_ctx *ctx, const jit_insn *in, uint32_t prefix) {
         int p = (w >> 24) & 1, u = (w >> 23) & 1, wb = (w >> 21) & 1, load = (w >> 20) & 1;
         unsigned rn = (w >> 16) & 15u, imm = w & 255u, first = dp ? d * 2u : d;
         unsigned count = (p && !wb) ? (dp ? 2u : 1u) : imm;
-        int single = vcw && count == 1u && !dp;
+        int single = (count == 1u && !dp);
         uint32_t off = imm * 4u;
-        /* Bail-capable: the block loop already flushed; keep memory exact. */
-        vc_flush(ctx);
         int vfp_const = 0;
         if (rn == 15u) {
             uint32_t base = (in->pc + 4u) & ~3u;
@@ -2806,32 +2728,40 @@ static void emit_vfp(jit_ctx *ctx, const jit_insn *in, uint32_t prefix) {
         }
         if (vfp_const) {
             e_add_uxtw(b, REG_X15, REG_RDTBL, REG_X15);
-            if (single) {
-                e_ldr_s_uimm(b, vc_def(ctx, first), REG_X15, 0);
-            } else {
-                for (unsigned i = 0; i < count; i++) {
+            for (unsigned i = 0; i < count; i++) {
+                unsigned idx = first + i;
+                int h = jit_pinned_s_host(idx);
+                if (h >= 0) e_ldr_s_uimm(b, (unsigned)h, REG_X15, i * 4u);
+                else {
                     e_ldr_uimm(b, 2, REG_X16, REG_X15, i * 4u);
-                    e_str_uimm(b, 2, REG_X16, REG_CPU, OFF_CPU_S(first + i));
-                    vc_drop(ctx, first + i);
+                    e_str_uimm(b, 2, REG_X16, REG_CPU, OFF_CPU_S(idx));
                 }
             }
         } else if (single && load) {
             emit_mem_read_prep(ctx, 4u, in->pc, prefix, in->itstate, 1);
-            unsigned sd = vc_def(ctx, first);
+            int h = jit_pinned_s_host(first);
             if (ctx->jit->fastmem_active) record_fault(ctx, buf_off(b), in->pc, prefix, in->itstate);
-            e_ldr_s_uimm(b, sd, REG_X15, 0);
+            if (h >= 0) {
+                e_ldr_s_uimm(b, (unsigned)h, REG_X15, 0);
+            } else {
+                e_ldr_s_uimm(b, 0, REG_X15, 0);
+                e_str_s_uimm(b, 0, REG_CPU, OFF_CPU_S(first));
+            }
         } else {
             emit_mem_check(ctx, !load, count * 4u, in->pc, prefix, in->itstate);
-            if (single) {
-                e_str_s_uimm(b, vc_read(ctx, first), REG_X15, 0);
-            } else {
-                for (unsigned i = 0; i < count; i++) {
-                    if (load) {
+            for (unsigned i = 0; i < count; i++) {
+                unsigned idx = first + i;
+                int h = jit_pinned_s_host(idx);
+                if (load) {
+                    if (h >= 0) e_ldr_s_uimm(b, (unsigned)h, REG_X15, i * 4u);
+                    else {
                         e_ldr_uimm(b, 2, REG_X16, REG_X15, i * 4u);
-                        e_str_uimm(b, 2, REG_X16, REG_CPU, OFF_CPU_S(first + i));
-                        vc_drop(ctx, first + i);
-                    } else {
-                        e_ldr_uimm(b, 2, REG_X16, REG_CPU, OFF_CPU_S(first + i));
+                        e_str_uimm(b, 2, REG_X16, REG_CPU, OFF_CPU_S(idx));
+                    }
+                } else {
+                    if (h >= 0) e_str_s_uimm(b, (unsigned)h, REG_X15, i * 4u);
+                    else {
+                        e_ldr_uimm(b, 2, REG_X16, REG_CPU, OFF_CPU_S(idx));
                         e_str_uimm(b, 2, REG_X16, REG_X15, i * 4u);
                     }
                 }
@@ -2849,30 +2779,25 @@ static void emit_vfp(jit_ctx *ctx, const jit_insn *in, uint32_t prefix) {
     unsigned di = dp ? d * 2u : d;
     unsigned ni = dp ? n * 2u : n;
     unsigned mi = dp ? m * 2u : m;
-    /* Data ops: cache only pure single-precision forms. Double-precision and
-     * F32<->F64 conversions run from memory after a full write-back. */
-    int f64cvt = (w >> 24) != 0xfeu && major == 11u && bit6 && sub == 7u && (w & 128u);
-    int vc = vcw && !dp && !f64cvt;
-    if (!vc) vc_flush(ctx);
 
     /* ARMv8-M / FPv5: VSEL, VMAXNM, VMINNM, VRINT[ANPM], VCVT[ANPM] */
     if ((w >> 24) == 0xfeu) {
         if (!(w & (1u << 23)) && !bit6) {
             static const unsigned vsel_cc[4] = { CC_EQ, CC_VS, CC_GE, CC_GT };
-            unsigned hn = vf_src(ctx, vc, dp, 0, ni);
-            unsigned hm = vf_src(ctx, vc, dp, 1, mi);
-            unsigned hd = vf_dst(ctx, vc, dp, 0, di);
+            unsigned hn = vf_src(ctx, dp, 0, ni);
+            unsigned hm = vf_src(ctx, dp, 1, mi);
+            unsigned hd = vf_dst(ctx, dp, 0, di);
             e_fcsel(b, dp, hd, hn, hm, vsel_cc[(w >> 20) & 3u]);
-            vf_commit(ctx, vc, dp, hd, di);
+            vf_commit(ctx, dp, hd, di);
             return;
         }
         if (major == 8u) {
-            unsigned hn = vf_src(ctx, vc, dp, 0, ni);
-            unsigned hm = vf_src(ctx, vc, dp, 1, mi);
-            unsigned hd = vf_dst(ctx, vc, dp, 0, di);
+            unsigned hn = vf_src(ctx, dp, 0, ni);
+            unsigned hm = vf_src(ctx, dp, 1, mi);
+            unsigned hd = vf_dst(ctx, dp, 0, di);
             if (bit6) e_fminnm(b, dp, hd, hn, hm);
             else e_fmaxnm(b, dp, hd, hn, hm);
-            vf_commit(ctx, vc, dp, hd, di);
+            vf_commit(ctx, dp, hd, di);
             emit_fpsr_sync(b, 0);
             return;
         }
@@ -2880,18 +2805,18 @@ static void emit_vfp(jit_ctx *ctx, const jit_insn *in, uint32_t prefix) {
             static const unsigned rmodes[4] = { 4, 0, 1, 2 }; /* A, N, P, M */
             unsigned rmode = rmodes[sub & 3u];
             if (sub >= 8u && sub <= 11u && !(w & 128u)) {
-                unsigned hm = vf_src(ctx, vc, dp, 0, mi);
-                unsigned hd = vf_dst(ctx, vc, dp, 0, di);
+                unsigned hm = vf_src(ctx, dp, 0, mi);
+                unsigned hd = vf_dst(ctx, dp, 0, di);
                 e_frint(b, dp, rmode, hd, hm);
-                vf_commit(ctx, vc, dp, hd, di);
+                vf_commit(ctx, dp, hd, di);
                 return;
             }
             if (sub >= 12u) {
                 unsigned sd_idx = vfp_reg(w, 0, 0);
                 int uns = !(w & 128u);
-                unsigned hm = vf_src(ctx, vc, dp, 0, mi);
+                unsigned hm = vf_src(ctx, dp, 0, mi);
                 e_fcvt_rmode(b, dp, rmode, uns, REG_X15, hm);
-                vf_write_gpr(ctx, vc, sd_idx, REG_X15);
+                vf_write_gpr(ctx, sd_idx, REG_X15);
                 emit_fpsr_sync(b, 0);
                 return;
             }
@@ -2901,32 +2826,32 @@ static void emit_vfp(jit_ctx *ctx, const jit_insn *in, uint32_t prefix) {
 
     /* Arithmetic & FMA */
     if (major <= 3u || major == 8u || major == 9u || major == 10u) {
-        unsigned hn = vf_src(ctx, vc, dp, 0, ni);
-        unsigned hm = vf_src(ctx, vc, dp, 1, mi);
+        unsigned hn = vf_src(ctx, dp, 0, ni);
+        unsigned hm = vf_src(ctx, dp, 1, mi);
         unsigned hd;
         if (major <= 1u) {
             /* Unfused VMLA/VMLS/VNMLA/VNMLS matching thumb-interpreter.c:450 */
-            unsigned hacc = vf_src(ctx, vc, dp, 2, di);
+            unsigned hacc = vf_src(ctx, dp, 2, di);
             e_fmul(b, dp, 0, hn, hm);
             if (bit6) e_fneg(b, dp, 0, 0);
             if (major == 1u) { e_fneg(b, dp, 2, hacc); hacc = 2; }
-            hd = vf_dst(ctx, vc, dp, 0, di);
+            hd = vf_dst(ctx, dp, 0, di);
             e_fadd(b, dp, hd, hacc, 0);
         } else if (major == 2u) {
-            hd = vf_dst(ctx, vc, dp, 0, di);
+            hd = vf_dst(ctx, dp, 0, di);
             if (bit6) e_fnmul(b, dp, hd, hn, hm);
             else e_fmul(b, dp, hd, hn, hm);
         } else if (major == 3u) {
-            hd = vf_dst(ctx, vc, dp, 0, di);
+            hd = vf_dst(ctx, dp, 0, di);
             if (bit6) e_fsub(b, dp, hd, hn, hm);
             else e_fadd(b, dp, hd, hn, hm);
         } else if (major == 8u) {
-            hd = vf_dst(ctx, vc, dp, 0, di);
+            hd = vf_dst(ctx, dp, 0, di);
             e_fdiv(b, dp, hd, hn, hm);
         } else {
             /* Fused VFMA/VFMS/VFNMA/VFNMS matching thumb-interpreter.c:453 */
-            unsigned hacc = vf_src(ctx, vc, dp, 2, di);
-            hd = vf_dst(ctx, vc, dp, 0, di);
+            unsigned hacc = vf_src(ctx, dp, 2, di);
+            hd = vf_dst(ctx, dp, 0, di);
             if (major == 10u) {
                 if (!bit6) e_fmadd(b, dp, hd, hn, hm, hacc);  /* +d + n*m */
                 else e_fmsub(b, dp, hd, hn, hm, hacc);        /* +d - n*m */
@@ -2935,7 +2860,7 @@ static void emit_vfp(jit_ctx *ctx, const jit_insn *in, uint32_t prefix) {
                 else e_fnmadd(b, dp, hd, hn, hm, hacc);       /* -d - n*m */
             }
         }
-        vf_commit(ctx, vc, dp, hd, di);
+        vf_commit(ctx, dp, hd, di);
         emit_fpsr_sync(b, 0);
         return;
     }
@@ -2948,40 +2873,38 @@ static void emit_vfp(jit_ctx *ctx, const jit_insn *in, uint32_t prefix) {
                          (imm & 64u ? 0x3fc0u : 0x4000u) | (imm & 63u)) << 48;
             e_mov_imm64(b, REG_X15, r);
             e_fmov_d_x(b, 0, REG_X15);
-            e_stur_d(b, 0, REG_CPU, (int32_t)OFF_CPU_S(di));
-            vc_drop(ctx, di);
-            vc_drop(ctx, di + 1u);
+            vf_commit(ctx, 1, 0, di);
         } else {
             uint32_t r = ((imm & 128u ? 0x8000u : 0u) |
                          (imm & 64u ? 0x3e00u : 0x4000u) | ((imm & 63u) << 3)) << 16;
             e_mov_imm32(b, REG_X15, r);
-            vf_write_gpr(ctx, vc, di, REG_X15);
+            vf_write_gpr(ctx, di, REG_X15);
         }
         return;
     }
 
     if (sub == 0u) {
         /* VMOV / VABS */
-        unsigned hm = vf_src(ctx, vc, dp, 0, mi);
-        unsigned hd = vf_dst(ctx, vc, dp, 0, di);
+        unsigned hm = vf_src(ctx, dp, 0, mi);
+        unsigned hd = vf_dst(ctx, dp, 0, di);
         if (w & 128u) e_fabs(b, dp, hd, hm);
         else if (hd != hm) e_fmov_reg(b, dp, hd, hm);
-        vf_commit(ctx, vc, dp, hd, di);
+        vf_commit(ctx, dp, hd, di);
         return;
     }
     if (sub == 1u) {
         /* VNEG / VSQRT */
-        unsigned hm = vf_src(ctx, vc, dp, 0, mi);
-        unsigned hd = vf_dst(ctx, vc, dp, 0, di);
-        if (w & 128u) { e_fsqrt(b, dp, hd, hm); vf_commit(ctx, vc, dp, hd, di); emit_fpsr_sync(b, 0); }
-        else { e_fneg(b, dp, hd, hm); vf_commit(ctx, vc, dp, hd, di); }
+        unsigned hm = vf_src(ctx, dp, 0, mi);
+        unsigned hd = vf_dst(ctx, dp, 0, di);
+        if (w & 128u) { e_fsqrt(b, dp, hd, hm); vf_commit(ctx, dp, hd, di); emit_fpsr_sync(b, 0); }
+        else { e_fneg(b, dp, hd, hm); vf_commit(ctx, dp, hd, di); }
         return;
     }
     if (sub == 4u || sub == 5u) {
         /* VCMP / VCMPE: preserve integer host NZCV! */
         e_mrs_nzcv(b, REG_X16);
-        unsigned hd = vf_src(ctx, vc, dp, 0, di);
-        unsigned hm = (sub == 4u) ? vf_src(ctx, vc, dp, 1, mi) : 1u;
+        unsigned hd = vf_src(ctx, dp, 0, di);
+        unsigned hm = (sub == 4u) ? vf_src(ctx, dp, 1, mi) : 1u;
         e_fcmp(b, dp, hd, hm, sub == 5u, !!(w & 128u));
         e_mrs_nzcv(b, REG_X17);
         e_ldr_uimm(b, 2, REG_X15, REG_CPU, OFF_CPU_FPSCR);
@@ -2995,38 +2918,39 @@ static void emit_vfp(jit_ctx *ctx, const jit_insn *in, uint32_t prefix) {
     if (sub == 6u || (sub == 7u && !(w & 128u))) {
         /* VRINTZ / VRINTR / VRINTX */
         unsigned rmode = (sub == 6u && (w & 128u)) ? 3u : (sub == 7u ? 6u : 7u);
-        unsigned hm = vf_src(ctx, vc, dp, 0, mi);
-        unsigned hd = vf_dst(ctx, vc, dp, 0, di);
+        unsigned hm = vf_src(ctx, dp, 0, mi);
+        unsigned hd = vf_dst(ctx, dp, 0, di);
         e_frint(b, dp, rmode, hd, hm);
-        vf_commit(ctx, vc, dp, hd, di);
+        vf_commit(ctx, dp, hd, di);
         emit_fpsr_sync(b, 0);
         return;
     }
     if (sub == 7u) {
-        /* VCVT.F64.F32 / VCVT.F32.F64 (uncached: flushed above) */
+        /* VCVT.F64.F32 / VCVT.F32.F64 */
         unsigned dest = vfp_reg(w, !dp, 0);
         unsigned dest_idx = !dp ? dest * 2u : dest;
-        e_fp_load(b, dp, 0, REG_CPU, OFF_CPU_S(mi));
-        if (dp) e_fcvt_s_d(b, 0, 0);
-        else e_fcvt_d_s(b, 0, 0);
-        vf_commit(ctx, 0, !dp, 0, dest_idx);
+        unsigned hm = vf_src(ctx, dp, 0, mi);
+        unsigned hd = vf_dst(ctx, !dp, 0, dest_idx);
+        if (dp) e_fcvt_s_d(b, hd, hm);
+        else e_fcvt_d_s(b, hd, hm);
+        vf_commit(ctx, !dp, hd, dest_idx);
         emit_fpsr_sync(b, 0);
         return;
     }
     if (sub == 8u) {
         /* VCVT.F32/F64.S32/U32 */
-        vf_read_gpr(ctx, vc, REG_X15, vfp_reg(w, 0, 2));
-        unsigned hd = vf_dst(ctx, vc, dp, 0, di);
+        vf_read_gpr(ctx, REG_X15, vfp_reg(w, 0, 2));
+        unsigned hd = vf_dst(ctx, dp, 0, di);
         if (w & 128u) e_scvtf(b, dp, hd, REG_X15);
         else e_ucvtf(b, dp, hd, REG_X15);
-        vf_commit(ctx, vc, dp, hd, di);
+        vf_commit(ctx, dp, hd, di);
         emit_fpsr_sync(b, 0);
         return;
     }
     if (sub == 12u || sub == 13u) {
         /* VCVT[R].U32/S32.F32/F64 */
         unsigned dest_idx = vfp_reg(w, 0, 0);
-        unsigned hm = vf_src(ctx, vc, dp, 0, mi);
+        unsigned hm = vf_src(ctx, dp, 0, mi);
         unsigned src = hm;
         if (!(w & 128u)) {
             /* Respect FPSCR.RMode (already loaded in host FPCR) and raise IXC */
@@ -3035,7 +2959,7 @@ static void emit_vfp(jit_ctx *ctx, const jit_insn *in, uint32_t prefix) {
         }
         if (sub == 12u) e_fcvtzu(b, dp, REG_X15, src);
         else e_fcvtzs(b, dp, REG_X15, src);
-        vf_write_gpr(ctx, vc, dest_idx, REG_X15);
+        vf_write_gpr(ctx, dest_idx, REG_X15);
         emit_fpsr_sync(b, 0);
         return;
     }
@@ -3046,7 +2970,7 @@ static void emit_vfp(jit_ctx *ctx, const jit_insn *in, uint32_t prefix) {
         unsigned frac = bits - imm;
         int uns = !!(sub & 1u);
         if (sub & 4u) {
-            unsigned hd = vf_src(ctx, vc, dp, 0, di);
+            unsigned hd = vf_src(ctx, dp, 0, di);
             if (frac == 0u) {
                 if (uns) e_fcvtzu(b, dp, REG_X15, hd);
                 else e_fcvtzs(b, dp, REG_X15, hd);
@@ -3055,21 +2979,20 @@ static void emit_vfp(jit_ctx *ctx, const jit_insn *in, uint32_t prefix) {
                 else e_fcvtzs_fix(b, dp, REG_X15, hd, frac);
             }
             if (!dp) {
-                vf_write_gpr(ctx, vc, di, REG_X15);
+                vf_write_gpr(ctx, di, REG_X15);
             } else {
                 if (!uns) e_sxtw(b, REG_X15, REG_X15);
                 e_fmov_d_x(b, 0, REG_X15);
-                vf_commit(ctx, vc, 1, 0, di);
+                vf_commit(ctx, 1, 0, di);
             }
             emit_fpsr_sync(b, 0);
         } else {
-            if (!dp) vf_read_gpr(ctx, vc, REG_X15, di);
-            else e_ldr_uimm(b, 2, REG_X15, REG_CPU, OFF_CPU_S(di));
+            vf_read_gpr(ctx, REG_X15, di);
             if (bits == 16u) {
                 if (uns) e_uxth(b, REG_X15, REG_X15);
                 else e_sxth(b, REG_X15, REG_X15);
             }
-            unsigned hd = vf_dst(ctx, vc, dp, 0, di);
+            unsigned hd = vf_dst(ctx, dp, 0, di);
             if (frac == 0u) {
                 if (uns) e_ucvtf(b, dp, hd, REG_X15);
                 else e_scvtf(b, dp, hd, REG_X15);
@@ -3077,7 +3000,7 @@ static void emit_vfp(jit_ctx *ctx, const jit_insn *in, uint32_t prefix) {
                 if (uns) e_ucvtf_fix(b, dp, hd, REG_X15, frac);
                 else e_scvtf_fix(b, dp, hd, REG_X15, frac);
             }
-            vf_commit(ctx, vc, dp, hd, di);
+            vf_commit(ctx, dp, hd, di);
             emit_fpsr_sync(b, 0);
         }
         return;
@@ -3708,7 +3631,6 @@ static void *jit_compile_block(m8_jit *jit, uint32_t pc, uint32_t max_insns, int
         ctx.fpca_checked = 0;
         ctx.use_tail = use_tail;
         ctx.npend = 0;
-        vc_reset(&ctx);
         if (!jit_decode_block(&ctx, pc, cap)) break;
 
         ctx.b.base = (uint32_t *)(jit->arena + start_off);
@@ -3721,10 +3643,6 @@ static void *jit_compile_block(m8_jit *jit, uint32_t pc, uint32_t max_insns, int
         while (i < ctx.insn_count) {
             const jit_insn *in = &ctx.insns[i];
             if (in->is_it_hdr) {
-                /* Conditional members: write back and disable the VFP cache. */
-                vc_flush(&ctx);
-                vc_drop_all(&ctx);
-                ctx.vc_on = 0;
                 i++;
                 while (i < ctx.insn_count && ctx.insns[i].itstate) {
                     const jit_insn *mi = &ctx.insns[i];
@@ -3739,11 +3657,8 @@ static void *jit_compile_block(m8_jit *jit, uint32_t pc, uint32_t max_insns, int
                     }
                     i++;
                 }
-                ctx.vc_on = 1;
                 continue;
             }
-            /* Bail-before-effects and block exits see exact cpu->s. */
-            if (in->is_branch || jit_insn_may_bail(&ctx, in)) vc_flush(&ctx);
             if (in->width == 2u) emit_thumb16(&ctx, in, i);
             else emit_thumb32(&ctx, in, i);
             if (in->is_branch) { ended = 1; i++; break; }
@@ -3751,7 +3666,6 @@ static void *jit_compile_block(m8_jit *jit, uint32_t pc, uint32_t max_insns, int
         }
 
         if (!ended) {
-            vc_flush(&ctx);
             const jit_insn *last = &ctx.insns[ctx.insn_count - 1u];
             emit_block_end_branch(&ctx, last->pc + last->width, ctx.insn_count, 0);
         }

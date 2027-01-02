@@ -36,6 +36,7 @@
 #include <string.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <sys/stat.h>
 
 #ifndef M8_NATIVE_APP_DEFAULT
 #define M8_NATIVE_APP_DEFAULT 1
@@ -670,6 +671,8 @@ static int android_worker_op_sync(m8_worker *worker, int pause_req,
                     (void)m8live_discard_pending(s->audio);
                 if (dirty && card && !m8_card_read_only(card) && s && s->rt)
                     (void)m8_card_save(card, s->rt);
+                else if (!card && s && s->rt && m8rt_sd_is_direct(s->rt))
+                    (void)m8rt_sd_flush(s->rt);
             }
             return ok ? 0 : -1;
         }
@@ -690,6 +693,11 @@ int main(int argc, char **argv) {
     {
         const char *env_fw = getenv("M8_FIRMWARE");
         if (env_fw && env_fw[0]) o.firmware = env_fw;
+        const char *env_vvfat = getenv("M8_VVFAT_DIR");
+        if (env_vvfat && env_vvfat[0] && !o.card && !o.demo && !o.image) {
+            struct stat vst;
+            if (stat(env_vvfat, &vst) == 0 && S_ISDIR(vst.st_mode)) o.card = env_vvfat;
+        }
         const char *env_data = getenv("M8_DATA_DIR");
         if (env_data && env_data[0] && !o.card && !o.demo && !o.image) {
             int cn = snprintf(android_card, sizeof android_card, "%s/card.img", env_data);
@@ -697,6 +705,18 @@ int main(int argc, char **argv) {
         }
     }
 #endif
+    const char *vvfat_dir = NULL;
+    if (!o.demo && !o.image && !o.export_folder) {
+        const char *candidate = o.card;
+        if (!candidate) {
+            const char *env_vvfat = getenv("M8_VVFAT_DIR");
+            if (env_vvfat && env_vvfat[0]) candidate = env_vvfat;
+        }
+        if (candidate) {
+            struct stat st;
+            if (stat(candidate, &st) == 0 && S_ISDIR(st.st_mode)) vvfat_dir = candidate;
+        }
+    }
     if (!o.firmware || !o.firmware[0]) {
         const char *env_fw = getenv("M8_FIRMWARE");
         if (env_fw && env_fw[0]) o.firmware = env_fw;
@@ -859,7 +879,7 @@ int main(int argc, char **argv) {
         gamepads = 1;
     }
     int created_demo=0;
-    if (!o.demo && !o.image) {
+    if (!o.demo && !o.image && !vvfat_dir) {
         if(!o.import_folder&&!o.project&&!o.session_script) {
             m8_fat_card *seed=NULL;m8_fat_error cause;
             if(m8_desktop_demo_create(&seed,&cause)!=M8_FAT_OK) {
@@ -878,7 +898,7 @@ int main(int argc, char **argv) {
 #ifdef M8_RUNTIME_ONLY
     if (o.aot_timing) SDL_setenv_unsafe("M8RT_AOT_TIMING", "1", 1);
     if (o.interpreter_profile) SDL_setenv_unsafe("M8RT_NATIVE_INTERPRETER_PROFILE", o.interpreter_profile, 1);
-    s.rt = m8rt_create_aot(o.firmware, card ? m8_card_path(card) : o.image, &rt_options, 0);
+    s.rt = m8rt_create_aot(o.firmware, vvfat_dir ? vvfat_dir : (card ? m8_card_path(card) : o.image), &rt_options, 0);
     if (!s.rt || *m8rt_error(s.rt)) { snprintf(error, sizeof error, "%s", m8rt_error(s.rt)); goto close; }
     if (m8rt_set_interpreter_mode(s.rt)) { snprintf(error, sizeof error, "Cannot enable portable interpreter mode"); goto close; }
     printf("runtime_only=1 profile=%s local_tap=%d\n", m8rt_firmware_profile_id(s.rt), m8rt_local_tap_supported(s.rt));
@@ -906,7 +926,7 @@ int main(int argc, char **argv) {
     native_boot = m8_host_native_boot_preload(o.native_boot, o.native_boot_library,
         native, aot, error, sizeof error);
     if (!native_boot) goto close;
-    s.rt = m8rt_create_aot(o.firmware, card ? m8_card_path(card) : o.image,
+    s.rt = m8rt_create_aot(o.firmware, vvfat_dir ? vvfat_dir : (card ? m8_card_path(card) : o.image),
                           &rt_options, m8_host_aot_requirements(aot) | m8_host_native_requirements(native));
     if (!s.rt || *m8rt_error(s.rt)) { snprintf(error, sizeof error, "%s", m8rt_error(s.rt)); goto close; }
     if (!o.native_boot && m8_host_aot_attach(s.rt, aot, error, sizeof error)) goto close;
@@ -927,7 +947,7 @@ int main(int argc, char **argv) {
     if (!native) goto close;
     native_boot = m8_host_native_boot_preload(1, o.native_boot_library, native, aot, error, sizeof error);
     if (!native_boot) goto close;
-    s.rt = m8rt_create_aot(o.firmware, card ? m8_card_path(card) : o.image,
+    s.rt = m8rt_create_aot(o.firmware, vvfat_dir ? vvfat_dir : (card ? m8_card_path(card) : o.image),
                           &rt_options, m8_host_aot_requirements(aot) | m8_host_native_requirements(native));
     if (!s.rt || *m8rt_error(s.rt)) { snprintf(error, sizeof error, "%s", m8rt_error(s.rt)); goto close; }
     if (m8_host_native_boot_attach(s.rt, native_boot, error, sizeof error)) goto close;
@@ -1085,7 +1105,7 @@ int main(int argc, char **argv) {
     last_android_log = s.started;
 #endif
     printf("M8 Native 6.5.2C threaded local / %s; firmware=%s card=%s\n", m8live_driver(s.audio),
-           o.firmware, card ? m8_card_path(card) : o.demo ? "temporary demo" : o.image);
+           o.firmware, card ? m8_card_path(card) : vvfat_dir ? vvfat_dir : o.demo ? "temporary demo" : o.image);
     fflush(stdout);
     renders_base = m8_render_present_count();
     status(&s, &state, cpu_base, main_base, -1, 0);

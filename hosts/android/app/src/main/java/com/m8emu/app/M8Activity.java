@@ -51,6 +51,9 @@ public class M8Activity extends SDLActivity {
     private static final int REQ_CHANGE_FOLDER_LEGACY_PERM = 0x4D3F;
     private static final String PREFS_NAME = "m8emu_prefs";
     private static final String PREF_STORAGE_DIR = "storage_dir";
+    private static final String PREF_STORAGE_MODE = "storage_mode";
+    private static final String STORAGE_MODE_IMAGE = "image";
+    private static final String STORAGE_MODE_VVFAT = "vvfat";
     private static final String PREF_STORAGE_SETUP_DONE = "storage_setup_done";
     private static final String PREF_TOUCH_KEYPAD = "touch_keypad";
     private static final String PREF_KEYPAD_THEME = "keypad_theme";
@@ -246,8 +249,17 @@ public class M8Activity extends SDLActivity {
         int keypadTheme = getKeypadThemeIndex();
         mThemeBarsEnabled = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getBoolean(PREF_THEME_BARS, true);
+        String storageMode = getStorageMode();
+        String vvfatPath = "";
+        if (STORAGE_MODE_VVFAT.equals(storageMode)) {
+            File liveCardDir = new File(dataDir, "LiveCard");
+            if (liveCardDir.isDirectory() || liveCardDir.mkdirs()) {
+                vvfatPath = liveCardDir.getAbsolutePath();
+            }
+        }
         if (!mBrokenLibraries) {
             nativeSetEnv("M8_DATA_DIR", dataDir.getAbsolutePath());
+            nativeSetEnv("M8_VVFAT_DIR", vvfatPath);
             nativeSetEnv("M8_ANDROID_KEYPAD", touchKeypad ? "1" : "0");
             nativeSetEnv("M8_ANDROID_KEYPAD_THEME", String.valueOf(keypadTheme));
             nativeSetEnv("M8_ANDROID_THEME_BARS", mThemeBarsEnabled ? "1" : "0");
@@ -659,10 +671,12 @@ public class M8Activity extends SDLActivity {
         boolean touchKeypad = isTouchKeypadEnabled();
         int themeIdx = getKeypadThemeIndex();
         boolean themeBars = mThemeBarsEnabled;
+        boolean useVvfat = STORAGE_MODE_VVFAT.equals(getStorageMode());
         String[] items = {
             "On-Screen Keypad: " + (touchKeypad ? "On" : "Off"),
             "Keypad Theme: " + KEYPAD_THEME_NAMES[themeIdx],
             "Theme-Matched Bars: " + (themeBars ? "On" : "Black"),
+            "Storage Mode: " + (useVvfat ? "Live Folder (VVFAT)" : "Card Image (.img)"),
             "SD Card Folder (" + shortDisplayPath(getStorageDir(this)) + ")",
             "Swap Firmware (.hex / .bin)",
             "Reset / Cold Boot",
@@ -711,15 +725,18 @@ public class M8Activity extends SDLActivity {
                         break;
                     }
                     case 3:
-                        startChangeFolderFlow();
+                        showStorageModeConfirmDialog();
                         break;
                     case 4:
-                        launchSwapFirmwarePicker();
+                        startChangeFolderFlow();
                         break;
                     case 5:
-                        showResetConfirmDialog();
+                        launchSwapFirmwarePicker();
                         break;
                     case 6:
+                        showResetConfirmDialog();
+                        break;
+                    case 7:
                         if (!mBrokenLibraries) {
                             nativeRequestQuit();
                         } else {
@@ -739,12 +756,51 @@ public class M8Activity extends SDLActivity {
             .show();
     }
 
+    private String getStorageMode() {
+        String mode = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(PREF_STORAGE_MODE, STORAGE_MODE_IMAGE);
+        return STORAGE_MODE_VVFAT.equals(mode) ? STORAGE_MODE_VVFAT : STORAGE_MODE_IMAGE;
+    }
+
+    private void showStorageModeConfirmDialog() {
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
+        boolean currentlyVvfat = STORAGE_MODE_VVFAT.equals(getStorageMode());
+        String nextMode = currentlyVvfat ? STORAGE_MODE_IMAGE : STORAGE_MODE_VVFAT;
+        String nextLabel = currentlyVvfat ? "Card Image (.img)" : "Live Folder (VVFAT)";
+        String detail = currentlyVvfat
+            ? "Switch back to card.img? Files inside LiveCard/ will not be deleted."
+            : "Switch to Live Folder (VVFAT) backed by LiveCard/? Your existing card.img will not be modified or deleted. Changes take effect on relaunch.";
+        new AlertDialog.Builder(this)
+            .setTitle("Switch to " + nextLabel + "?")
+            .setMessage(detail)
+            .setPositiveButton("Switch & Relaunch", (dialog, which) -> {
+                getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(PREF_STORAGE_MODE, nextMode)
+                    .apply();
+                mRelaunchOnExit = true;
+                if (!mBrokenLibraries) {
+                    nativeRequestQuit();
+                } else {
+                    finish();
+                }
+            })
+            .setNegativeButton(R.string.reset_confirm_cancel, null)
+            .show();
+    }
+
     private void showAboutDialog() {
         if (isFinishing() || isDestroyed()) {
             return;
         }
         String fwName = mFirmwarePath != null ? new File(mFirmwarePath).getName() : "none";
-        String msg = "M8Emu v0.4.0-android.6\n\n"
+        String modeLabel = STORAGE_MODE_VVFAT.equals(getStorageMode())
+            ? "Live Folder (VVFAT)"
+            : "Card Image (.img)";
+        String msg = "M8Emu v0.4.0-android.8\n\n"
+            + "Storage Mode: " + modeLabel + "\n"
             + "SD Card: " + shortDisplayPath(getStorageDir(this)) + "\n"
             + "Firmware: " + fwName + "\n\n"
             + "Physical QWERTY Keys:\n"
